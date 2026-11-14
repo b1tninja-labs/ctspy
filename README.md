@@ -9,7 +9,7 @@
 code is implemented and tested against real logs, and so are tile fetching (sans-IO, against the C2SP
 static-ct-api and tlog-tiles layouts) and the v1 submission client (`client.add_chain`, sans-IO, its SCT
 verified against the chain sent), and one pass of the v1 monitor loop (`monitor.watch`, with a durable
-compact-frontier cursor). The policy stub is not: it raises `NotImplementedError` rather than answering. Read
+compact-frontier cursor), and the tiled-log counterparts: `tilewatch` (follow a static-ct-api or tlog-tiles log from verified checkpoints and tiles), `issuers` (a data-tile entry's chain by fingerprint) and `sctaudit` (an SCT checked by its `leaf_index`). The policy stub is not: it raises `NotImplementedError` rather than answering. Read
 [ROADMAP.md](ROADMAP.md) for which rows are done and which test pins each.
 
 ctspy -- certificate transparency verification in Python
@@ -89,6 +89,9 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | `tiles` | log storage tiles: paths, sans-IO fetching, data-tile parsing and tile hashes to a root (static-ct-api and tlog-tiles, outside the RFC series) |
 | `client` | `add-chain` and `add-pre-chain`, sans-IO, with the returned SCT verified over the chain sent (RFC 6962 sections 4.1, 4.2) |
 | `monitor` | one pass of the RFC 6962 section 5.3 loop, sans-IO, with a durable frontier cursor; what to alert on is the sink's |
+| `tilewatch` | one pass over a tiled log: verified checkpoint, level-0 hash tiles, frontier consistency, entries to the sink only after proof (static-ct-api, tlog-tiles) |
+| `issuers` | a static log's issuer certificates by fingerprint, checked to hash to it |
+| `sctaudit` | an SCT from a static log checked against the entry its `leaf_index` names |
 | `policy` | stub: which logs and artifacts a deployment will accept (a non-goal below; see ROADMAP) |
 | `loglist` | verifying Chrome's signed log list (not RFC 9162 - a platform mechanism a monitor has to check) |
 

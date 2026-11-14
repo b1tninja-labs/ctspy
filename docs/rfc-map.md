@@ -167,26 +167,22 @@ only where a client relies on it.
 
 #### Gaps: obligations ctspy does not meet
 
-1. **Entry bundles are parsed but not hashed against their level-0 tile.** `c2sp:tlog-tiles@09f3e51§Log entries`
-   defines a bundle as uint16 length-prefixed entries, each hashing to the corresponding level-0 tile entry. Until
-   8d0284f `fetch_tile(kind="entries")` checked bundles with the data-tile parser; it now uses
-   `tiles.parse_entry_bundle` and `TiledLog.spec` keeps the two documents apart. What is still missing is the
-   bundle counterpart of `verify_data_tile`: no function hashes a bundle's entries against the level-0 tile.
-2. **gzip.** `c2sp:static-ct-api@09f3e51§Log entries` says clients MUST support `Content-Encoding: gzip`. Nothing in
-   `ctspy/` decodes it, and `fetch_tile`'s docstring does not make it the `get` callable's job.
-   `tools/tile_probe.py` sends `Accept-Encoding: identity` (on purpose, to measure stored bytes) and does not read
-   `Content-Encoding`, so a log that compresses without negotiation would hand it gzip bytes that then fail to parse.
-3. **Issuers.** `c2sp:static-ct-api@09f3e51§Issuers`: no function builds `issuer/<fingerprint>`, fetches it, or
-   checks that the answer is one DER certificate hashing to the fingerprint, so a data-tile entry cannot be turned
-   back into the chain RFC 6962's `extra_data` would carry.
-4. **Tailing a tiled log.** `c2sp:static-ct-api@09f3e51§Partial Tiles` and `c2sp:tlog-tiles@09f3e51§Log entries`:
-   `monitor.watch` is the RFC 6962 `get-entries` loop. There is no tiled monitor, and no function checks the
-   consistency of two checkpoints from tiles, which a client that skips partial data tiles MUST do.
-5. **Prefix balancing and the parallel fallback** (both SHOULD). `c2sp:tlog-tiles@09f3e51§APIs`: `fetch_tile`
-   always tries `TiledLog.prefixes` in order and its `get` sees one full URL at a time, so its docstring's "balancing
-   between them is the transport's" cannot be acted on. `c2sp:static-ct-api@09f3e51§Partial Tiles`: the full-tile
-   fallback runs after the partial tile fails on every prefix, not in parallel.
-6. **Checking an SCT by its index.** `c2sp:static-ct-api@09f3e51§SCT Extension` gives `leaf_index` so that auditors
-   can check an SCT's inclusion by fetching the entry by index. `leaf_index_of` reads the index, but nothing fetches
-   that entry and compares it with the SCT, and nothing flags an SCT from a static log that lacks `leaf_index`,
-   which the log MUST include.
+Found on 2026-11-14 and worked the same day; the status below is as of the commits named, and `ROADMAP.md` has the
+row and its test for each.
+
+1. **Entry bundles hashed against their level-0 tile:** closed. `tiles.verify_entry_bundle` (and
+   `parse_entry_bundle` since 8d0284f; `fetch_tile(kind="entries")` no longer uses the data-tile parser).
+2. **gzip** (`c2sp:static-ct-api@09f3e51§Log entries`, "Clients MUST support `Content-Encoding: gzip`"): the library
+   side is closed, `tiles.decode_body` and `fetch_tile` accepting `(body, content_encoding)`. Still open: ctspy ships
+   no transport, so sending `Accept-Encoding: gzip, identity` (the SHOULD) is the caller's; `tools/tile_probe.py`
+   sends `identity` on purpose and now decodes whatever a log sends anyway.
+3. **Issuers** (`c2sp:static-ct-api@09f3e51§Issuers`): closed. `ctspy/issuers.py`.
+4. **Tailing a tiled log** (`c2sp:static-ct-api@09f3e51§Partial Tiles`, `c2sp:tlog-tiles@09f3e51§Log entries`):
+   closed for the MUSTs by `ctspy/tilewatch.py`, with the limits its ROADMAP row states (no in-pass parallel
+   fallback; a first pass is linear).
+5. **Prefix balancing and the parallel fallback** (both SHOULD; `c2sp:tlog-tiles@09f3e51§APIs`,
+   `c2sp:static-ct-api@09f3e51§Partial Tiles`): implemented as `TiledLog(balance=True)` and
+   `fetch_tile(parallel_fallback=True)`, **off by default**, so a caller meets them only by opting in.
+6. **Checking an SCT by its index** (`c2sp:static-ct-api@09f3e51§SCT Extension`): closed. `ctspy/sctaudit.py`. It
+   does not tie the data tile to a checkpoint; `tilewatch` proves tiles to a checkpoint, `sctaudit` compares one
+   entry with an SCT, and joining the two is the caller's.

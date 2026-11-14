@@ -23,6 +23,7 @@ from . import (
     sctaudit,
     sth,
     tiles,
+    tilewatch,
     transcript,
 )
 from .client import add_chain
@@ -76,6 +77,7 @@ __all__ = [
     "sctaudit",
     "sth",
     "tiles",
+    "tilewatch",
     "transcript",
     "verify",
     "verify_consistency",
