@@ -8,8 +8,8 @@
 **Pre-alpha.** SCT, signed-tree-head, Merkle-proof, log-entry, certificate-scan and log-list-signature
 code is implemented and tested against real logs, and so are tile fetching (sans-IO, against the C2SP
 static-ct-api and tlog-tiles layouts) and the v1 submission client (`client.add_chain`, sans-IO, its SCT
-verified against the chain sent). The monitor and the policy stub are not: each raises
-`NotImplementedError` rather than answering. Read
+verified against the chain sent), and one pass of the v1 monitor loop (`monitor.watch`, with a durable
+compact-frontier cursor). The policy stub is not: it raises `NotImplementedError` rather than answering. Read
 [ROADMAP.md](ROADMAP.md) for which rows are done and which test pins each.
 
 ctspy -- certificate transparency verification in Python
@@ -56,7 +56,7 @@ What works today, as of 2026-11-05 - the list above is the plan, this is the cod
   transport. It verifies a document and says nothing about whether a certificate is compliant - deciding that is
   the platform's job, see "What it does not do".
 
-Not built: v2 `TransItem` and v2 SCTs, v2 submission, monitoring, and policy - partly
+Not built: v2 `TransItem` and v2 SCTs, v2 submission and monitoring, and policy - partly
 because RFC 9162's v2 has no deployed log to verify against yet.
 
 ## Specification spine
@@ -88,7 +88,7 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | `ecdsa` | the CT edge around `sigwire.verify`: strict SPKI and DER-signature reading, `log_id`, and `verify_sha256` |
 | `tiles` | log storage tiles: paths, sans-IO fetching, data-tile parsing and tile hashes to a root (static-ct-api and tlog-tiles, outside the RFC series) |
 | `client` | `add-chain` and `add-pre-chain`, sans-IO, with the returned SCT verified over the chain sent (RFC 6962 sections 4.1, 4.2) |
-| `monitor` | stub: stream reading, diffing and alerting on unexpected issuance |
+| `monitor` | one pass of the RFC 6962 section 5.3 loop, sans-IO, with a durable frontier cursor; what to alert on is the sink's |
 | `policy` | stub: which logs and artifacts a deployment will accept (a non-goal below; see ROADMAP) |
 | `loglist` | verifying Chrome's signed log list (not RFC 9162 - a platform mechanism a monitor has to check) |
 

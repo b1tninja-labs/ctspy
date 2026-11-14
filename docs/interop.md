@@ -113,6 +113,12 @@ applies to `first == 1` as well); 13 and 41 are ragged, which is where split-poi
 usually wrong. The test also flips one byte in the entry block and confirms the log's own proof stops
 verifying, so the five accepts are not a formality.
 
+The same five answers are also evidence about the specification. RFC 6962 section 4.4 says both sizes given to
+`get-sth-consistency` "must be from existing v1 STHs", and 2, 3, 8, 13 and 41 are not the sizes of any head the log
+published: Xenon2026h2 served proofs from them anyway. `monitor.watch(max_entries=...)` relies on that to bound a
+pass over a backlog, and says so; without `max_entries` it compares only against a signed head
+(`tests/test_monitor.py::test_watch` replays these bytes as a monitor pass).
+
 Two deployment details the sweep produced:
 
 - **`get-entries` page size is not a per-operator constant - it is a byte budget, and it moves.** Measured twice on
