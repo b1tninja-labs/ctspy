@@ -6,6 +6,9 @@
 | RFC 6962 | Obsolete | 2013-07 | 2026-11-05 |
 | RFC 5246 | Obsolete (RFC 8446, RFC 9846) | 2008-08 | 2026-11-13 |
 | RFC 8017 | Informational, current | 2016-11 | 2026-11-13 |
+| RFC 4492 | Informational, obsolete (RFC 8422) | 2006-05 | 2026-11-14 |
+| RFC 8422 | Proposed Standard, obsolete (RFC 9846) | 2018-08 | 2026-11-14 |
+| RFC 9846 | Proposed Standard, current | 2026-07 | 2026-11-14 |
 | RFC 8032 | Informational, current | 2017-01 | 2026-11-13 |
 | RFC 9942 | Proposed Standard, current | 2026-06 | 2026-11-13 |
 
@@ -64,8 +67,23 @@ nor section 7.4.1.4.1 has an erratum. Of the ten verified:
 
 One difference from the text, not an erratum: section 4.7 gives `DigitallySigned.signature` as
 `opaque<0..2^16-1>`, and `sct.py` and `sth.py` read it as `<1..2^16-1>`. A zero-length signature cannot verify,
-so refusing it early is deliberate strictness. Section 4.7 specifies RSA and DSA signature bodies only; where the
-ECDSA body (`Ecdsa-Sig-Value`) is defined was not read here and is a roadmap row, so no section is cited for it.
+so refusing it early is deliberate strictness. Section 4.7 specifies RSA and DSA signature bodies only.
+
+### Where the ECDSA body of `DigitallySigned` is defined (rfclib, 2026-11-14)
+
+RFC 4492 section 5.4 paragraph 43, the ECC-in-TLS document in force when RFC 6962 was written: "The digitally-signed
+element is encoded as an opaque vector <0..2^16-1>, the contents of which are the DER encoding" of
+`Ecdsa-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }` (paragraph 44). Its successor RFC 8422 (Proposed Standard,
+2018) keeps the same sentence and structure in section 5.4 paragraphs 28-29, and RFC 9846 (TLS 1.3, 2026-07, which
+obsoletes RFC 8422 and RFC 5246) section 4.3.3 paragraph 7 still defines the ECDSA signature as "a DER-encoded
+[X690] ECDSA-Sig-Value structure as defined in [RFC4492]". So all three agree, and `ecdsa.parse_der_signature`
+cites RFC 4492 section 5.4. RFC 6962 itself cites only RFC 5246 for the encoding; the link to RFC 4492 is RFC
+5246's (RFC 4492 is updated by RFC 5246).
+
+Verified errata: RFC 4492 has three (2389 and 3652 on `ECBasisType` in section 5.4, 4783 on wording in section
+5.7) and RFC 8422 has two (5703 on the RSA reference in section 5.10, 6002 on IANA's DTLS-OK flag). None touches
+`Ecdsa-Sig-Value` or how it sits inside `digitally-signed`. The DER strictness `parse_der_signature` adds (minimal
+lengths, no leading zero bytes, no trailing data) follows from "DER encoding"; BER would allow the alternatives.
 
 ## Documents outside the RFC series
 

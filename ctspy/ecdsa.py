@@ -81,7 +81,11 @@ def _read_integer(content: bytes, *, what: str) -> int:
 
 
 def parse_der_signature(raw: bytes) -> tuple[int, int]:
-    """DER `SEQUENCE { INTEGER r, INTEGER s }`, strictly: no padding, no trailing bytes."""
+    """DER `SEQUENCE { INTEGER r, INTEGER s }`, strictly: no padding, no trailing bytes.
+
+    The `Ecdsa-Sig-Value` of RFC 4492 section 5.4 (kept by RFC 8422 section 5.4 and referenced by RFC 9846
+    section 4.3.3): the contents of the `digitally-signed` opaque vector are its DER encoding. `docs/rfc-map.md`.
+    """
     body, end = _read_tlv(raw, 0, expect=0x30, what="ECDSA-Sig-Value")
     if end != len(raw):
         raise SignatureDecodeError(f"ECDSA-Sig-Value has {len(raw) - end} trailing bytes")
