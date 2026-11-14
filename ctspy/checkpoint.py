@@ -1,9 +1,10 @@
 """C2SP signed notes and transparency-log checkpoints.
 
-Specifications, outside the RFC series, read at commit `09f3e519fe79bcbdccadcf821182e3b488a14d71` (also in the
-primarysource `c2sp` collection): `signed-note` (the container), `tlog-checkpoint` (the note text of a signed
-tree head) and `static-ct-api` section "Checkpoints" (how a static CT log signs one, type 0x05). They are the
-missing half of `tools/tile_probe.py`'s `checkpoint_verified: false`: a static log serves a checkpoint where a
+Specifications outside the RFC series, cited by refs of the primarysource `c2sp` collection at commit
+`09f3e519fe79bcbdccadcf821182e3b488a14d71` (publisher URLs and licence in `docs/rfc-map.md`):
+`c2sp:signed-note@09f3e51§Format` and `c2sp:signed-note@09f3e51§Signatures` (the container),
+`c2sp:tlog-checkpoint@09f3e51§Note text` (the note text of a signed tree head) and
+`c2sp:static-ct-api@09f3e51§Checkpoints` (how a static CT log signs one, type 0x05). They are the missing half of `tools/tile_probe.py`'s `checkpoint_verified: false`: a static log serves a checkpoint where a
 dynamic one serves `get-sth`.
 
 A note is text, a blank line, and signature lines `<em dash> <name> <base64(key id || signature)>`. Three rules
@@ -16,8 +17,8 @@ decide what a verifier may believe, and all three are enforced here:
 - a note with **no** verifying signature from a known key is rejected.
 
 Supported signature types: `0x01` Ed25519 over the note text (verified through `sigwire.verify`), `0x04` the
-timestamped Ed25519 checkpoint cosignature of c2sp.org/tlog-cosignature (the signed message is
-`cosignature/v1`, `time <decimal>`, then the note text; read in the same commit), and `0x05` the RFC 6962
+timestamped Ed25519 checkpoint cosignature of `c2sp:tlog-cosignature@09f3e51§Ed25519` (the signed message is
+`cosignature/v1`, `time <decimal>`, then the note text), and `0x05` the RFC 6962
 `TreeHeadSignature` wrapped as static-ct-api defines it (verified through `sth.verify`). Two assigned types are
 refused when a verifier is constructed, never skipped: `0x02` (ECDSA "as implemented by
 transparency-dev/witness", defined by code and not by a document) and `0x06` (timestamped ML-DSA-44; its
@@ -25,7 +26,7 @@ specification is read, but the `cryptography` floor `sigwire[verify]` declares o
 primitive, so it is not written here). A verifier that quietly accepted a key it cannot use would turn a
 configuration mistake into "no signature verified" later.
 
-`from_sth` and `to_sth` are the conversion static-ct-api section "Checkpoints" says a `get-sth` response allows
+`from_sth` and `to_sth` are the conversion `c2sp:static-ct-api@09f3e51§Checkpoints` says a `get-sth` response allows
 "with knowledge of the origin line": no private key is involved, so neither makes a signature genuine. Verify
 the result (`verify_checkpoint`, or `sth.verify` on what `to_sth` returns).
 
@@ -87,7 +88,7 @@ _DEFERRED = {
 }
 
 _EM_DASH_PREFIX = "— "
-# signed-note, "Format": verifiers MUST accept at least 16 signatures and SHOULD apply a limit.
+# `c2sp:signed-note@09f3e51§Format`: verifiers MUST accept at least 16 signatures and SHOULD apply a limit.
 DEFAULT_MAX_SIGNATURES = 64
 _DECIMAL = re.compile(r"(0|[1-9][0-9]*)")
 _UINT64_MAX = 2**64 - 1
@@ -253,7 +254,10 @@ def ed25519_verifier(name: str, public_key: bytes) -> Verifier:
 
 
 def ed25519_cosigner_verifier(name: str, public_key: bytes) -> Verifier:
-    """A type-0x04 verifier: a timestamped Ed25519 checkpoint cosignature (c2sp.org/tlog-cosignature)."""
+    """A type-0x04 verifier: a timestamped Ed25519 checkpoint cosignature.
+
+    `c2sp:tlog-cosignature@09f3e51§Ed25519` and `c2sp:tlog-checkpoint@09f3e51§Ed25519 Checkpoint Cosignatures`.
+    """
     if len(public_key) != 32:
         raise NoteError(f"an Ed25519 public key is 32 bytes, this one is {len(public_key)}")
     return Verifier(
@@ -442,7 +446,9 @@ def verify_checkpoint(
 
 
 def static_log_origin(submission_prefix: str) -> str:
-    """static-ct-api "Checkpoints": the origin line is the submission prefix, scheme removed, no trailing slash.
+    """The origin line is the submission prefix, scheme removed, no trailing slash.
+
+    `c2sp:static-ct-api@09f3e51§Checkpoints`.
 
     `https://rome.ct.example.com/2024h1/` gives `rome.ct.example.com/2024h1`, the specification's own example.
     The log list calls the prefix `submission_url`.

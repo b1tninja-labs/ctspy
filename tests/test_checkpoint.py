@@ -2,12 +2,14 @@
 
 Evidence, with where each piece came from:
 
-- the signed-note specification's own example (vkey `example.com/foo+530d903a+...` and its note), read at C2SP
-  commit 09f3e519fe79bcbdccadcf821182e3b488a14d71 (section "Verifier keys", "Example"): a real Ed25519 vector;
-- the tlog-checkpoint specification's example note text (origin `example.com/behind-the-sofa`), parsed only,
-  because the specification publishes no key for it;
+- the signed-note specification's own example (vkey `example.com/foo+530d903a+...` and its note),
+  `c2sp:signed-note@09f3e51§Example` (C2SP commit 09f3e519fe79bcbdccadcf821182e3b488a14d71): a real Ed25519 vector;
+- the tlog-checkpoint specification's example note text (origin `example.com/behind-the-sofa`),
+  `c2sp:tlog-checkpoint@09f3e51§Transparency Log Checkpoints`, parsed only, because the specification publishes
+  no key for it;
 - a production STH, `fixtures/argon2026h2-sth.json` (captured 2026-11-05 from Google's Argon2026h2 log), re-wrapped
-  as the type-0x05 checkpoint static-ct-api describes, which is the conversion that section says a `get-sth`
+  as the type-0x05 checkpoint `c2sp:static-ct-api@09f3e51§Checkpoints` describes, which is the conversion that
+  section says a `get-sth`
   response allows without the private key. This proves the 0x05 plumbing against a real log signature, though
   not against a static log's own checkpoint: no such log's key is pinned in this repository;
 - notes signed here with `cryptography` as an Ed25519 oracle, for the rules the specification states in prose.
@@ -342,7 +344,7 @@ def test_from_sth_refuses_what_cannot_be_a_checkpoint() -> None:
 
 
 def test_the_origin_is_the_submission_prefix_without_scheme_or_trailing_slash() -> None:
-    """static-ct-api's own example: `https://rome.ct.example.com/2024h1/` is `rome.ct.example.com/2024h1`."""
+    """`c2sp:static-ct-api@09f3e51§Checkpoints`'s own example: `https://rome.ct.example.com/2024h1/` is `rome.ct.example.com/2024h1`."""
     assert checkpoint.static_log_origin("https://rome.ct.example.com/2024h1/") == (
         "rome.ct.example.com/2024h1"
     )
@@ -416,7 +418,7 @@ def cosign(
 
 
 def test_the_cosignature_message_is_the_specifications_example_input() -> None:
-    """tlog-cosignature prints the signature input for this checkpoint at time 1679315147; the key signs it."""
+    """`c2sp:tlog-cosignature@09f3e51§Ed25519` prints the signature input for this checkpoint at time 1679315147; the key signs it."""
     private = Ed25519PrivateKey.generate()
     name = "witness.example/w1"
     line = cosign(private, name, SPEC_CHECKPOINT_TEXT, 1679315147, message=COSIGN_SPEC_INPUT)

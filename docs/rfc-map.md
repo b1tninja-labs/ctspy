@@ -87,36 +87,106 @@ lengths, no leading zero bytes, no trailing data) follows from "DER encoding"; B
 
 ## Documents outside the RFC series
 
-Neither rfclib nor itulib holds these. The primarysource `c2sp` collection now does (refs such as
-`c2sp:signed-note@09f3e51§Format`), and until that collection is imported locally each is cited by URL **and a
-commit of the repository that publishes it**. Commit `09f3e519fe79bcbdccadcf821182e3b488a14d71` is the tip of `main` of
-<https://github.com/C2SP/C2SP> as read on 2026-11-13 (`git ls-remote`). The four files below were confirmed to
-exist at that commit (HTTP 200). On 2026-11-13 `signed-note`, `tlog-checkpoint` and the "Checkpoints" section of
-`static-ct-api` were fetched from `raw.githubusercontent.com` at that commit, their sha256 matched the primarysource
-catalogue, and they were read in full: they are what `ctspy/checkpoint.py` implements. `tlog-tiles` and the rest
-of `static-ct-api` (tiles, log entries, issuers) are **not read yet, so no section of them is cited**. Rule 2
-above applies as it does to an RFC.
+Neither rfclib nor itulib holds these. The primarysource `c2sp` collection does, and they are cited by its refs,
+`c2sp:<document>@09f3e51§<Section>`: for example `c2sp:static-ct-api@09f3e51§Checkpoints`. Every ref in this
+file resolves with `cite` (checked 2026-11-14). Commit `09f3e519fe79bcbdccadcf821182e3b488a14d71` is the tip of
+`main` of <https://github.com/C2SP/C2SP> as read on 2026-11-13 (`git ls-remote`). Before the collection was imported, the
+files were fetched raw from `raw.githubusercontent.com` at that commit on 2026-11-13 and their sha256 checked against
+the collection catalogue; the imported copies hash to the same values (below). Rule 2 above applies as it does to
+an RFC.
 
-| Specification | URL at the commit | Needed for |
+**The corpus on this machine.** Imported 2026-11-14 (`install.json` records `2026-11-14T22:20:05+00:00`) under
+`%LOCALAPPDATA%\primarysource\c2sp\09f3e519fe79bcbdccadcf821182e3b488a14d71\`: 31 specification files at that
+commit. The importer writes a file only if its sha256 equals the collection catalogue's pin, and the reader checks
+the sha256 again on every load. The five files ctspy uses hash to `signed-note` `bd9bf002...`,
+`tlog-checkpoint` `528317ad...`, `tlog-cosignature` `9cf3f0ef...`, `static-ct-api` `e7173ca6...` and `tlog-tiles`
+`951b7c96...`; the last three are the values `ROADMAP.md` recorded from the raw fetches of 2026-11-13. Licence: CC BY 4.0, as `cite` prints for each ref. The
+collection is reached through its command line:
+
+    python -c "import sys; from primarysource.c2sp.cli import main; sys.exit(main(sys.argv[1:]))" read "static-ct-api@09f3e51§Log entries"
+
+(`docs`, `outline <doc>`, `read <ref>`, `search "<words>" --doc <doc>` and `cite <ref>` are the subcommands.) The
+`primarysource` MCP server in this workspace's sessions serves the `rfc`, `itu`, `nist` and `usb` tools and no
+`c2sp` tool (checked 2026-11-14), so an agent that looks only at its MCP tools will not find these documents.
+
+The table keeps one URL per document as the publisher record. The URLs are not used as citations.
+
+| Specification | Publisher record (URL at the commit) | Needed for |
 |---|---|---|
-| static-ct-api | <https://github.com/C2SP/C2SP/blob/09f3e519fe79bcbdccadcf821182e3b488a14d71/static-ct-api.md> | tiled log layout, data tiles, the leaf encoding of a static log (`tiles.fetch_tile`) |
-| tlog-tiles | <https://github.com/C2SP/C2SP/blob/09f3e519fe79bcbdccadcf821182e3b488a14d71/tlog-tiles.md> | the tile paths and hash-tile encoding static-ct-api builds on |
+| static-ct-api | <https://github.com/C2SP/C2SP/blob/09f3e519fe79bcbdccadcf821182e3b488a14d71/static-ct-api.md> | the checkpoint a static log signs (`checkpoint.verify_static_log_checkpoint`), the tile layout, data tiles and `TileLeaf` (`tiles`), the `leaf_index` SCT extension (`tiles.leaf_index_of`); read in full 2026-11-14 |
+| tlog-tiles | <https://github.com/C2SP/C2SP/blob/09f3e519fe79bcbdccadcf821182e3b488a14d71/tlog-tiles.md> | the tile paths, hash tiles, partial tiles, entry bundles and pruning static-ct-api builds on (`tiles`); read in full 2026-11-14 |
 | tlog-checkpoint | <https://github.com/C2SP/C2SP/blob/09f3e519fe79bcbdccadcf821182e3b488a14d71/tlog-checkpoint.md> | the checkpoint a static log signs in place of an STH (`checkpoint.parse_checkpoint`; read) |
 | tlog-cosignature | <https://github.com/C2SP/C2SP/blob/09f3e519fe79bcbdccadcf821182e3b488a14d71/tlog-cosignature.md> | the definition of "origin", and the Ed25519 checkpoint cosignature (type 0x04: `checkpoint.ed25519_cosigner_verifier`; read; the ML-DSA-44 half is read but not implemented) |
 | signed-note | <https://github.com/C2SP/C2SP/blob/09f3e519fe79bcbdccadcf821182e3b488a14d71/signed-note.md> | the signature container a checkpoint is wrapped in (`checkpoint.parse_note`, `verify_note`; read) |
 
-Read and implemented from these on 2026-11-13: signed-note "Format" (UTF-8, no control characters, text ends with a
-newline, the last empty line separates the signatures, at least 16 signatures accepted), "Signatures" (unknown
-(name, ID) pairs ignored; a known key that fails rejects the note; no verifying known key rejects it), "Signature
-types" (0x01 Ed25519, 0x05 RFC 6962 `TreeHeadSignature`; 0x02, 0x04, 0x06 assigned but defined elsewhere) and
-"Verifier keys"; tlog-checkpoint "Note text" (origin, decimal size without leading zeros, base64 root, opaque
-extension lines) and "Signatures" (no repeated name and key ID); static-ct-api "Checkpoints" (type 0x05: key ID over
-the log ID, body `uint64 timestamp` then the `TreeHeadSignature`, no extension lines). The signed-note example is a
-test vector. tlog-cosignature was read the same day: the "origin" is the checkpoint's first line (for a static CT log
-the submission prefix, `checkpoint.static_log_origin`); the Ed25519 cosignature (0x04) signs `cosignature/v1`,
-`time <decimal>` and then the checkpoint lines, extension lines included, and is implemented; the ML-DSA-44
-cosignature (0x06) signs a `CosignedSubtree` and is not, because `cryptography` 46.0.7 has no ML-DSA. The
-specification prints the 0x04 signature input for an example and no signature, so no third-party vector exists.
+Read and implemented from these on 2026-11-13: `c2sp:signed-note@09f3e51§Format` (UTF-8, no control characters,
+text ends with a newline, the last empty line separates the signatures, at least 16 signatures accepted),
+`c2sp:signed-note@09f3e51§Signatures` (unknown (name, ID) pairs ignored; a known key that fails rejects the note; no
+verifying known key rejects it), `c2sp:signed-note@09f3e51§Signature types` (0x01 Ed25519, 0x05 RFC 6962
+`TreeHeadSignature`; 0x02, 0x04, 0x06 assigned but defined elsewhere) and `c2sp:signed-note@09f3e51§Verifier keys`;
+`c2sp:tlog-checkpoint@09f3e51§Note text` (origin, decimal size without leading zeros, base64 root, opaque extension
+lines) and `c2sp:tlog-checkpoint@09f3e51§Signatures` (no repeated name and key ID);
+`c2sp:static-ct-api@09f3e51§Checkpoints` (type 0x05: key ID over the log ID, body `uint64 timestamp` then the
+`TreeHeadSignature`, no extension lines). The example in `c2sp:signed-note@09f3e51§Example` is a test vector.
+tlog-cosignature was read the same day: the "origin" is the checkpoint's first line
+(`c2sp:tlog-cosignature@09f3e51§Cosigners`; for a static CT log the submission prefix,
+`checkpoint.static_log_origin`); the Ed25519 cosignature (0x04, `c2sp:tlog-cosignature@09f3e51§Ed25519` and
+`c2sp:tlog-checkpoint@09f3e51§Ed25519 Checkpoint Cosignatures`) signs `cosignature/v1`, `time <decimal>` and then
+the checkpoint lines, extension lines included, and is implemented; the ML-DSA-44 cosignature (0x06,
+`c2sp:tlog-cosignature@09f3e51§ML-DSA-44`) signs a `CosignedSubtree` and is not, because `cryptography` 46.0.7 has
+no ML-DSA. The specification prints the 0x04 signature input for an example and no signature, so no third-party
+vector exists.
 
 Chrome's CT log list (`loglist`) is the other non-RFC source; its signature scheme is RFC 8017 above, and the
 list's own format is Chrome's published schema, recorded in `docs/interop.md`.
+
+### static-ct-api and tlog-tiles, section by section (read through the collection, 2026-11-14)
+
+Both documents were read in full through the collection. The table gives what each section obliges a *client* (a
+monitor, an auditor, a verifier of SCTs) to do and what in ctspy meets it; an obligation on the log alone is noted
+only where a client relies on it.
+
+| Ref | What it obliges a client to do | ctspy |
+|---|---|---|
+| `c2sp:static-ct-api@09f3e51§Parameters` | Tell the *submission prefix* (write APIs, and the checkpoint origin) from the *monitoring prefix* (read APIs); a log may use one value for both | `checkpoint.verify_static_log_checkpoint` takes the submission prefix, `tiles.TiledLog` the monitoring prefixes |
+| `c2sp:static-ct-api@09f3e51§Submission APIs` | Nothing beyond RFC 6962: `add-chain`, `add-pre-chain` and `get-roots` are RFC 6962's, and the SCT and its signature are RFC 6962 section 3.2's. A log may refuse precertificates issued with a Precertificate Signing Certificate | `client.add_chain` (both endpoints; it already refuses a Precertificate Signing Certificate chain), `sct.verify`. No `get-roots` call exists; a client does not need one |
+| `c2sp:static-ct-api@09f3e51§SCT Extension` | Read `CtExtensions` as a list of one-byte type and two-byte-length data, ignore the order, and expect no duplicated type. `leaf_index` (type 0) is a big-endian 40-bit index; the field is 8 bytes when it holds only that. TLS clients still include the field in the signed message (RFC 6962) | `tiles.leaf_index_of` (a duplicate and a `leaf_index` not 5 bytes long are refused, other types skipped), `TileLeaf.leaf_index`; `sct.verify` signs over the extensions as received. The index is not used for anything: gap 6 |
+| `c2sp:static-ct-api@09f3e51§Monitoring APIs` | The cryptography is RFC 6962's; the tiles are another encoding of the same data | `merkle`, `tiles.subtree_hash` |
+| `c2sp:static-ct-api@09f3e51§Merkle Tree` | Tile path `tile/<L>/<N>[.p/<W>]`, `L` 0 to 5, `N` in 3-digit elements with `x` on all but the last, `W` 1 to 255; a full tile is 256 hashes (8,192 bytes); a hash at level 1 or above is the MTH of a full tile below | `tiles.tile_path`, `parse_tile_path`, `format_index`, `parse_index`, `parse_hash_tile`, `subtree_hash`, `check_full_tiles`, `root_from_tiles`; `TiledLog.max_level` 5 |
+| `c2sp:static-ct-api@09f3e51§Partial Tiles` | A partial tile at level `l` of a size-`s` tree is `floor(s / 256**l) mod 256` wide and is never hashed upward. MUST NOT fetch a partial tile without a verified checkpoint whose size requires it; SHOULD fetch the full tile in parallel as a fallback. A tailing client that skips partial data tiles MUST fetch the partial level-0 tile and verify the current checkpoint with it, MUST verify the next checkpoint's consistency with the current one, and MUST fetch a data tile that stays partial too long | `tiles.tile_width`, `tiles_for_tree`, `root_from_tiles` (asks only for the partial tiles the size needs); `fetch_tile` falls back to the full tile, one after the other, and its docstring leaves the verified-checkpoint precondition to the caller. Tailing: gap 4; parallel fallback: gap 5 |
+| `c2sp:static-ct-api@09f3e51§Log entries` | Data tile `tile/data/<N>[.p/<W>]`: a sequence of `TileLeaf` (RFC 6962 `TimestampedEntry`; the submitted precertificate for a `precert_entry`; issuer fingerprints of 32 bytes in `<0..2^16-1>`), each matching the level-0 tile at its position. Clients MUST support `Content-Encoding: gzip`, which a log may use without negotiation, and SHOULD send `gzip` and `identity` in `Accept-Encoding` | `tiles.parse_data_tile`, `TileLeaf`, `verify_data_tile`, `fetch_tile(kind="data")`. gzip: gap 2 |
+| `c2sp:static-ct-api@09f3e51§Issuers` | Each fingerprint a `TileLeaf` names is served at `issuer/<lowercase hex SHA-256>` as one DER certificate hashing to it | `TileLeaf.chain` holds the fingerprints; nothing fetches or checks an issuer: gap 3 |
+| `c2sp:tlog-tiles@09f3e51§Parameters` | The origin line SHOULD be a URL prefix without scheme or trailing slash | `checkpoint.static_log_origin` (static-ct-api's stronger rule: the submission prefix) |
+| `c2sp:tlog-tiles@09f3e51§APIs` | A log MUST NOT serve redirects; clients SHOULD balance fetches between the URL prefixes and SHOULD try another prefix when a fetch fails | `fetch_tile` tries the prefixes in order and requires its `get` not to follow redirects. Balancing: gap 5 |
+| `c2sp:tlog-tiles@09f3e51§Checkpoints` | The checkpoint carries at least one signature from the log and may carry cosignatures | `checkpoint.verify_checkpoint`, `verify_note` (no known signer: rejected) |
+| `c2sp:tlog-tiles@09f3e51§Merkle Tree` | As static-ct-api, with `L` 0 to 63, and a tile's start and end index `n * 256**(l+1)` and `(n + 1) * 256**(l+1)` | `TiledLog(max_level=63)`, `tiles.MAX_LEVEL_TLOG_TILES` |
+| `c2sp:tlog-tiles@09f3e51§Partial Tiles` | As static-ct-api, except that fetching the full tile as a fallback is a MAY | as for static-ct-api |
+| `c2sp:tlog-tiles@09f3e51§Log entries` | Entry bundle `tile/entries/<N>[.p/<W>]`: big-endian uint16 length-prefixed entries, each hashing (RFC 6962 section 2.1) to the level-0 tile; the same tailing MUSTs as static-ct-api; SHOULD send `gzip` and `identity` | `tile_path(kind="entries")`, `parse_tile_path`. The body: gap 1 |
+| `c2sp:tlog-tiles@09f3e51§Pruning` | A log may refuse a full tile or bundle whose end index is at or below its *minimum index*; everything at or above it stays obtainable | `TileNotFoundError` is how a `get` reports the refusal; ctspy has no notion of a minimum index |
+| `c2sp:tlog-tiles@09f3e51§Retention Policies` | Policy for log ecosystems; it suggests that relying parties reject entries below a per-log lower bound. No client MUST | nothing |
+
+#### Gaps: obligations ctspy does not meet
+
+1. **Entry bundles are parsed but not hashed against their level-0 tile.** `c2sp:tlog-tiles@09f3e51§Log entries`
+   defines a bundle as uint16 length-prefixed entries, each hashing to the corresponding level-0 tile entry. Until
+   8d0284f `fetch_tile(kind="entries")` checked bundles with the data-tile parser; it now uses
+   `tiles.parse_entry_bundle` and `TiledLog.spec` keeps the two documents apart. What is still missing is the
+   bundle counterpart of `verify_data_tile`: no function hashes a bundle's entries against the level-0 tile.
+2. **gzip.** `c2sp:static-ct-api@09f3e51§Log entries` says clients MUST support `Content-Encoding: gzip`. Nothing in
+   `ctspy/` decodes it, and `fetch_tile`'s docstring does not make it the `get` callable's job.
+   `tools/tile_probe.py` sends `Accept-Encoding: identity` (on purpose, to measure stored bytes) and does not read
+   `Content-Encoding`, so a log that compresses without negotiation would hand it gzip bytes that then fail to parse.
+3. **Issuers.** `c2sp:static-ct-api@09f3e51§Issuers`: no function builds `issuer/<fingerprint>`, fetches it, or
+   checks that the answer is one DER certificate hashing to the fingerprint, so a data-tile entry cannot be turned
+   back into the chain RFC 6962's `extra_data` would carry.
+4. **Tailing a tiled log.** `c2sp:static-ct-api@09f3e51§Partial Tiles` and `c2sp:tlog-tiles@09f3e51§Log entries`:
+   `monitor.watch` is the RFC 6962 `get-entries` loop. There is no tiled monitor, and no function checks the
+   consistency of two checkpoints from tiles, which a client that skips partial data tiles MUST do.
+5. **Prefix balancing and the parallel fallback** (both SHOULD). `c2sp:tlog-tiles@09f3e51§APIs`: `fetch_tile`
+   always tries `TiledLog.prefixes` in order and its `get` sees one full URL at a time, so its docstring's "balancing
+   between them is the transport's" cannot be acted on. `c2sp:static-ct-api@09f3e51§Partial Tiles`: the full-tile
+   fallback runs after the partial tile fails on every prefix, not in parallel.
+6. **Checking an SCT by its index.** `c2sp:static-ct-api@09f3e51§SCT Extension` gives `leaf_index` so that auditors
+   can check an SCT's inclusion by fetching the entry by index. `leaf_index_of` reads the index, but nothing fetches
+   that entry and compares it with the SCT, and nothing flags an SCT from a static log that lacks `leaf_index`,
+   which the log MUST include.
