@@ -13,9 +13,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      # sigwire: unpublished sibling(s) that pyproject.toml puts on pythonpath and
+      # mypy_path (or declares, directly or through another sibling). They resolve by path locally, so CI
+      # checks each one out into .deps/ and installs it with --no-deps (CI sweep, round 11).
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja/sigwire
+          path: .deps/sigwire
+      - run: python -m pip install --no-deps .deps/sigwire
       - run: python -m pip install -e ".[dev]"
-      - run: ruff check .
-      - run: ruff format --check .
+      - run: ruff check . --config 'extend-exclude=[".deps"]'
+      - run: ruff format --check . --config 'extend-exclude=[".deps"]'
       - run: mypy ctspy tests
       # check_dist inspects a built wheel, and the generated workflow never built one. The step failed
       # identically at home and in CI ("no wheel in dist/"); it only ever looked green locally because
@@ -39,6 +47,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      # sigwire: unpublished sibling(s) that pyproject.toml puts on pythonpath and
+      # mypy_path (or declares, directly or through another sibling). They resolve by path locally, so CI
+      # checks each one out into .deps/ and installs it with --no-deps (CI sweep, round 11).
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja/sigwire
+          path: .deps/sigwire
+      - run: python -m pip install --no-deps .deps/sigwire
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest -q --cov
       # Asserts stripped: a wire path guarded by assert is unguarded in production.

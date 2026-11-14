@@ -17,6 +17,14 @@ jobs:
       # pip is upgraded first because the audit covers pip itself, and a runner image's pip lags
       # the advisories by weeks: the finding would be about the image, not this project.
       - run: python -m pip install --upgrade pip
+      # sigwire: unpublished sibling(s) that pyproject.toml puts on pythonpath and
+      # mypy_path (or declares, directly or through another sibling). They resolve by path locally, so CI
+      # checks each one out into .deps/ and installs it with --no-deps (CI sweep, round 11).
+      - uses: actions/checkout@v4
+        with:
+          repository: b1tninja/sigwire
+          path: .deps/sigwire
+      - run: python -m pip install --no-deps .deps/sigwire
       - run: python -m pip install -e ".[dev]" pip-audit
       # The resolved environment is audited rather than the declarations, because the declarations
       # are floors. It is audited in place rather than through a frozen requirements file: a freeze
