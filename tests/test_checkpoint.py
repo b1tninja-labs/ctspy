@@ -7,7 +7,7 @@ Evidence, with where each piece came from:
 - the tlog-checkpoint specification's example note text (origin `example.com/behind-the-sofa`),
   `c2sp:tlog-checkpoint@09f3e51§Transparency Log Checkpoints`, parsed only, because the specification publishes
   no key for it;
-- a production STH, `fixtures/argon2026h2-sth.json` (captured 2026-11-05 from Google's Argon2026h2 log), re-wrapped
+- a production STH, `fixtures/argon2026h2-sth.json` (captured 2026-11-06 from Google's Argon2026h2 log, whose head is signed 2026-11-06T13:02:41Z), re-wrapped
   as the type-0x05 checkpoint `c2sp:static-ct-api@09f3e51§Checkpoints` describes, which is the conversion that
   section says a `get-sth`
   response allows without the private key. This proves the 0x05 plumbing against a real log signature, though
