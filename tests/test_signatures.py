@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+import pathlib
 
 import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from ctspy.ecdsa import (
     P256,
@@ -135,3 +138,38 @@ def test_a_valid_looking_key_off_the_curve_is_rejected() -> None:
     with pytest.raises(SignatureDecodeError, match="not a point on the curve"):
         EcdsaKey.from_spki(tampered)
     assert verify_sha256(key, b"x", private.sign(b"x", ec.ECDSA(hashes.SHA256())))
+
+
+def test_every_log_in_the_signed_list_declares_a_p256_key() -> None:
+    """The guard behind leaving Ed25519 (0x0807) unbuilt: it fails the day a listed log declares another key.
+
+    RFC 9162 section 10.2.2 registers Ed25519 as well as ECDSA P-256, and `EcdsaKey.from_spki` refuses it at
+    pin-load. That refusal is only a defensible default while no log uses it, so this reads every `logs` and
+    `tiled_logs` key in Chrome's signed log list (`tests/fixtures/loglist`, whose signature
+    `tests/test_log_list_signature.py` checks) and requires each to load as P-256 with the `log_id` the list
+    declares. A key of any other type is the signal to build it, not to skip the entry.
+    """
+    listing = json.loads(
+        (pathlib.Path(__file__).parent / "fixtures" / "loglist" / "log_list.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    keys = [
+        log
+        for operator in listing["operators"]
+        for kind in ("logs", "tiled_logs")
+        for log in operator.get(kind, [])
+    ]
+    assert len(keys) >= 50, f"only {len(keys)} logs in the list; the fixture looks truncated"
+    for log in keys:
+        spki = base64.b64decode(log["key"])
+        key = EcdsaKey.from_spki(spki)  # raises for Ed25519, RSA or another curve
+        assert key.curve is P256, log["description"]
+        assert key.log_id == base64.b64decode(log["log_id"]), log["description"]
+    ed25519 = (
+        Ed25519PrivateKey.generate()
+        .public_key()
+        .public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    )
+    with pytest.raises(SignatureDecodeError, match="not id-ecPublicKey"):
+        EcdsaKey.from_spki(ed25519)
