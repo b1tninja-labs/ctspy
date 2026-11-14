@@ -29,7 +29,9 @@ The layout, as the two documents state it (``c2sp:tlog-tiles@09f3e51§Merkle Tre
 
 from __future__ import annotations
 
+import asyncio
 import re
+import zlib
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
@@ -42,11 +44,14 @@ from .transcript import Reader, TranscriptError
 __all__ = [
     "FULL_WIDTH",
     "HASH_SIZE",
+    "MAX_DECODED_BODY",
+    "ContentEncodingError",
     "TileLeaf",
     "TileNotFoundError",
     "TileRef",
     "TiledLog",
     "check_full_tiles",
+    "decode_body",
     "fetch_tile",
     "format_index",
     "leaf_index_of",
@@ -61,12 +66,16 @@ __all__ = [
     "tile_width",
     "tiles_for_tree",
     "verify_data_tile",
+    "verify_entry_bundle",
 ]
 
 FULL_WIDTH = 256  # c2sp:tlog-tiles@09f3e51§Merkle Tree: full tiles are exactly 256 hashes wide
 HASH_SIZE = 32  # SHA-256
 MAX_LEVEL_TLOG_TILES = 63  # c2sp:tlog-tiles@09f3e51§Merkle Tree: "between 0 and 63"
 MAX_LEVEL_STATIC_CT = 5  # c2sp:static-ct-api@09f3e51§Merkle Tree: "between 0 and 5"
+# The most a decoded tile body may be. A full hash tile is 8,192 bytes and a full data tile or bundle is
+# 256 entries; 64 MiB is far above any real tile and far below what a gzip bomb (about 1000:1) inflates to.
+MAX_DECODED_BODY = 64 * 1024 * 1024
 
 Kind = Literal["hash", "data", "entries"]
 Spec = Literal["static-ct-api", "tlog-tiles"]
@@ -101,9 +110,14 @@ class TiledLog:
     because the level range and the entry format change together. :attr:`entry_kind` is the one non-hash
     ``kind`` :func:`fetch_tile` accepts for the log. The checkpoint origin and keys are the checkpoint
     module's business.
+
+    ``balance`` (default off, so the prefixes are tried in the order given) makes :meth:`order_prefixes`
+    rotate its starting prefix on every call, which :func:`fetch_tile` makes once per tile: "Clients SHOULD
+    balance fetches between configured URL prefixes" (``c2sp:tlog-tiles@09f3e51§APIs``). The rotation is
+    the only state a :class:`TiledLog` keeps, and it is a counter, not a clock or a random source.
     """
 
-    __slots__ = ("max_level", "prefixes", "spec")
+    __slots__ = ("_cursor", "balance", "max_level", "prefixes", "spec")
 
     def __init__(
         self,
@@ -111,6 +125,7 @@ class TiledLog:
         *,
         max_level: int | None = None,
         spec: Spec = "static-ct-api",
+        balance: bool = False,
     ) -> None:
         if not prefixes:
             raise ValueError("a tiled log has at least one URL prefix")
@@ -126,6 +141,21 @@ class TiledLog:
         self.prefixes = tuple(prefix.rstrip("/") for prefix in prefixes)
         self.max_level = max_level
         self.spec: Spec = spec
+        self.balance = balance
+        self._cursor = 0
+
+    def order_prefixes(self) -> tuple[str, ...]:
+        """The prefixes in the order one request should try them: as given, or rotated when ``balance``.
+
+        With ``balance`` the first prefix advances by one per call (round robin) and the others follow in
+        cyclic order, so a failure still reaches every prefix ("If fetching a resource fails, clients
+        SHOULD try fetching the corresponding resource on another URL prefix").
+        """
+        if not self.balance:
+            return self.prefixes
+        start = self._cursor % len(self.prefixes)
+        self._cursor += 1
+        return self.prefixes[start:] + self.prefixes[:start]
 
     @property
     def entry_kind(self) -> Kind:
@@ -502,9 +532,80 @@ def verify_data_tile(data: bytes, level0_hashes: bytes) -> tuple[TileLeaf, ...]:
     return leaves
 
 
+def verify_entry_bundle(data: bytes, level0_hashes: bytes) -> tuple[bytes, ...]:
+    """Parse an entry bundle and check each entry hashes to the hash the level-0 tile holds at its position.
+
+    "Each entry in a bundle hashes to the corresponding entry in the corresponding level 0 Merkle Tree
+    tile. Hashing of entries is performed according to RFC 6962, Section 2.1"
+    (``c2sp:tlog-tiles@09f3e51§Log entries``): the hash of entry ``d`` is the leaf hash
+    ``SHA-256(0x00 || d)`` (RFC 6962 sec. 2.1, ``MTH({d(0)})``), taken over the entry's bytes without
+    the uint16 length prefix. This is the counterpart of :func:`verify_data_tile`; an entry here is opaque,
+    so the hash is over the entry as served.
+
+    Both arguments are the raw bytes of the tiles at the same index and width. Raises
+    :class:`~ctspy.errors.VerificationError` on the first position that disagrees and when the entry count
+    and the hash count differ; a malformed bundle or hash tile raises
+    :class:`~ctspy.transcript.TranscriptError`. Tying the hashes to a checkpoint stays the caller's.
+    """
+    entries = parse_entry_bundle(data)
+    hashes = parse_hash_tile(level0_hashes, len(level0_hashes) // HASH_SIZE)
+    if len(entries) != len(hashes):
+        raise VerificationError(
+            f"the entry bundle has {len(entries)} entries, the hash tile {len(hashes)}"
+        )
+    for position, (entry, expected) in enumerate(zip(entries, hashes, strict=True)):
+        if merkle.leaf_hash(entry) != expected:
+            raise VerificationError(f"entry {position} does not hash to the level-0 tile's hash")
+    return entries
+
+
 # ---- fetching ------------------------------------------------------------------------------------
 
-Getter = Callable[[str], Awaitable[bytes]]
+
+class ContentEncodingError(TranscriptError):
+    """A body could not be decoded: an unknown ``Content-Encoding``, bad gzip, or output over the cap."""
+
+
+def decode_body(
+    body: bytes, content_encoding: str | None = None, *, limit: int = MAX_DECODED_BODY
+) -> bytes:
+    """Undo the HTTP ``Content-Encoding`` of a tile body; a pure function of its arguments.
+
+    "Clients MUST support ``Content-Encoding: gzip`` and logs MAY use it with no negotiation"
+    (``c2sp:static-ct-api@09f3e51§Log entries``; ``c2sp:tlog-tiles@09f3e51§Log entries`` says the same of
+    entry bundles), so a gzip body can arrive though the request never asked for one. ``content_encoding``
+    is the response header's value or ``None``: ``identity`` and the empty value return ``body``; ``gzip``
+    (and its alias ``x-gzip``) is decompressed; a comma-separated list is undone last to first, as HTTP
+    applies codings in the order listed. Any other coding raises :class:`ContentEncodingError` rather than
+    passing compressed bytes on to a parser.
+
+    The output is capped at ``limit`` bytes (:data:`MAX_DECODED_BODY`), counted while inflating, so a
+    decompression bomb is refused after at most ``limit + 1`` bytes of work and memory instead of expanding
+    without bound; the cap holds at every stage of a list. Truncated or corrupt gzip raises too.
+    """
+    codings = [c.strip().lower() for c in (content_encoding or "").split(",")]
+    for coding in reversed([c for c in codings if c]):
+        if coding == "identity":
+            continue
+        if coding not in ("gzip", "x-gzip"):
+            raise ContentEncodingError(f"Content-Encoding {coding!r} is not supported")
+        inflater = zlib.decompressobj(wbits=31)  # 16 + 15: a gzip wrapper only
+        try:
+            out = inflater.decompress(body, limit + 1)
+        except zlib.error as error:
+            raise ContentEncodingError(f"a gzip body is corrupt: {error}") from error
+        if len(out) > limit:
+            raise ContentEncodingError(f"a gzip body inflates past the {limit} byte limit")
+        if not inflater.eof:
+            raise ContentEncodingError("a gzip body is truncated")
+        body = out
+    if len(body) > limit:
+        raise ContentEncodingError(f"a body of {len(body)} bytes is past the {limit} byte limit")
+    return body
+
+
+type Response = bytes | tuple[bytes, str | None]
+Getter = Callable[[str], Awaitable[Response]]
 
 
 async def fetch_tile(
@@ -515,8 +616,9 @@ async def fetch_tile(
     get: Getter,
     level: int = 0,
     kind: Kind = "hash",
+    parallel_fallback: bool = False,
 ) -> bytes:
-    """Fetch tile ``index`` of ``level`` through ``get`` and return its checked bytes (C2SP tiles, not RFC 9162).
+    """Fetch tile ``index`` of ``level`` through ``get`` and return its decoded, checked bytes (C2SP tiles, not RFC 9162).
 
     ``kind`` is ``"hash"`` or the log's :attr:`TiledLog.entry_kind`: ``"data"`` for a static-ct-api log,
     ``"entries"`` for a tlog-tiles log. The other one, and a ``level`` past the log's ``max_level``, raise
@@ -525,14 +627,29 @@ async def fetch_tile(
 
     ``get(url)`` is the caller's transport: it returns the body, raises :class:`TileNotFoundError` when the
     resource is absent, and must not follow redirects ("MUST NOT serve redirect responses",
-    ``c2sp:tlog-tiles@09f3e51§APIs``). The URL prefixes are tried in order, which is the specified recovery
-    ("If fetching a resource fails, clients SHOULD try fetching the corresponding resource on another URL
-    prefix"); balancing between them is the transport's. A partial tile (``width`` under 256) that no prefix
-    serves is looked for as the full tile, which ``c2sp:tlog-tiles@09f3e51§Partial Tiles`` allows a log to
-    have replaced it with; the caller tells which it got by the length. A hash tile must be ``32 * width``
-    bytes, and a data tile (:func:`parse_data_tile`) or an entry bundle (:func:`parse_entry_bundle`) must parse
-    to ``width`` entries, or the answer is rejected and the next prefix tried. When every prefix fails, the
-    last failure is raised.
+    ``c2sp:tlog-tiles@09f3e51§APIs``). It returns either the body ``bytes`` (the original contract, taken
+    as already decoded) or a ``(body, content_encoding)`` pair, ``content_encoding`` being the response's
+    ``Content-Encoding`` header or ``None``. Decoding belongs here and not in the transport because the MUST
+    is on the *client* and a log may gzip without being asked
+    (``c2sp:static-ct-api@09f3e51§Log entries``): a transport that returns the pair gets :func:`decode_body`
+    for free, one that decodes itself returns bytes, and compressed bytes reach a parser only if the
+    transport hid the header. A body that fails to decode (unknown coding, corrupt gzip, past
+    :data:`MAX_DECODED_BODY`) is a failure of that prefix like any other bad body. A transport should send
+    ``Accept-Encoding: gzip, identity`` ("Clients SHOULD include ``gzip`` and ``identity``").
+
+    The URL prefixes are tried in :meth:`TiledLog.order_prefixes` order, which is the order given unless the
+    log was built with ``balance=True`` (rotating the start per tile, "Clients SHOULD balance fetches
+    between configured URL prefixes"); on failure the next is tried ("If fetching a resource fails, clients
+    SHOULD try fetching the corresponding resource on another URL prefix"). A partial tile (``width`` under
+    256) that no prefix serves is looked for as the full tile, which ``c2sp:tlog-tiles@09f3e51§Partial
+    Tiles`` allows a log to have replaced it with; the caller tells which it got by the length. With
+    ``parallel_fallback`` (default off) the full tile is requested at the same time as the partial one,
+    through ``asyncio.gather``, rather than after the partial fails ("SHOULD fetch the full tile in
+    parallel as a fallback", ``c2sp:static-ct-api@09f3e51§Partial Tiles``; tlog-tiles says MAY); the partial
+    tile is preferred when both arrive, and the cost is one full-tile download wasted when the partial was
+    there. A hash tile must be ``32 * width`` bytes, and a data tile (:func:`parse_data_tile`) or an entry
+    bundle (:func:`parse_entry_bundle`) must parse to ``width`` entries, or the answer is rejected and the
+    next prefix tried. When every prefix fails, the last failure is raised.
 
     Only call this for a partial tile when a verified checkpoint requires it: "Clients MUST NOT fetch
     arbitrary partial tiles without verifying a checkpoint with a size that requires their existence".
@@ -542,21 +659,46 @@ async def fetch_tile(
             f"a {log.spec} log serves its entries as {log.entry_kind!r} tiles, not {kind!r}"
         )
     wanted = [width] if width == FULL_WIDTH else [width, FULL_WIDTH]
+    paths = [tile_path(level, index, w, kind=kind, max_level=log.max_level) for w in wanted]
+    order = log.order_prefixes()
+    if parallel_fallback and len(wanted) == 2:
+        outcomes = await asyncio.gather(
+            *(_try(order, path, w, kind, get) for path, w in zip(paths, wanted, strict=True)),
+            return_exceptions=True,
+        )
+        for outcome in outcomes:
+            if isinstance(outcome, bytes):
+                return outcome
+        last = outcomes[-1]
+        if isinstance(last, BaseException):
+            raise last
+        raise TileNotFoundError("no URL prefix served the tile")  # not reached
     failure: Exception = TileNotFoundError("no URL prefix served the tile")
-    for attempt in wanted:
-        path = tile_path(level, index, attempt, kind=kind, max_level=log.max_level)
-        for prefix in log.prefixes:
-            try:
-                body = await get(f"{prefix}/{path}")
-            except TileNotFoundError as error:
-                failure = error
-                continue
-            try:
-                _check(body, attempt, kind)
-            except TranscriptError as error:
-                failure = error
-                continue
-            return body
+    for path, attempt in zip(paths, wanted, strict=True):
+        try:
+            return await _try(order, path, attempt, kind, get)
+        except (TileNotFoundError, TranscriptError) as error:
+            failure = error
+    raise failure
+
+
+async def _try(order: Sequence[str], path: str, width: int, kind: Kind, get: Getter) -> bytes:
+    """One tile's path on each prefix in turn: the first body that decodes and checks, else the last failure."""
+    failure: Exception = TileNotFoundError("no URL prefix served the tile")
+    for prefix in order:
+        try:
+            response = await get(f"{prefix}/{path}")
+        except TileNotFoundError as error:
+            failure = error
+            continue
+        body, encoding = (response, None) if isinstance(response, bytes) else response
+        try:
+            body = decode_body(body, encoding)
+            _check(body, width, kind)
+        except TranscriptError as error:
+            failure = error
+            continue
+        return body
     raise failure
 
 

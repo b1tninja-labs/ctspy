@@ -10,6 +10,7 @@ entries are built here with ``struct`` (not ctspy's writer) from RFC 6962 sec. 3
 from __future__ import annotations
 
 import asyncio
+import gzip
 import hashlib
 import struct
 
@@ -502,3 +503,209 @@ def test_full_tiles_are_checked_against_the_level_above() -> None:
     forged[(0, 5, 256)] = tile[:-32] + bytes(32)
     with pytest.raises(VerificationError, match="tile 0/5 does not hash"):
         tiles.check_full_tiles(70_000, Store(forged))
+
+
+# ---- entry bundles against their level-0 tile, gzip, balancing and the parallel fallback -------
+# Every body below is INVENTED (no real tile is checked in), as above.
+
+
+def bundle_and_hashes(count: int) -> tuple[bytes, bytes, list[bytes]]:
+    entries = [b"bundle entry %d" % i for i in range(count)]
+    return entry_bundle(entries), b"".join(merkle.leaf_hash(e) for e in entries), entries
+
+
+def test_entry_bundle_entries_are_hashed_against_the_level_0_tile() -> None:
+    bundle, hashes, entries = bundle_and_hashes(5)
+    assert list(tiles.verify_entry_bundle(bundle, hashes)) == entries
+    # a flipped byte inside entry 3 fails, and names the position
+    at = bundle.index(entries[3]) + 2
+    flipped = bundle[:at] + bytes([bundle[at] ^ 1]) + bundle[at + 1 :]
+    with pytest.raises(VerificationError, match="entry 3"):
+        tiles.verify_entry_bundle(flipped, hashes)
+    # the first disagreement is reported, not a later one
+    swapped = hashes[32:64] + hashes[:32] + hashes[64:]
+    with pytest.raises(VerificationError, match="entry 0"):
+        tiles.verify_entry_bundle(bundle, swapped)
+    # a count mismatch either way
+    with pytest.raises(VerificationError, match="5 entries, the hash tile 4"):
+        tiles.verify_entry_bundle(bundle, hashes[:-32])
+    with pytest.raises(VerificationError, match="5 entries, the hash tile 6"):
+        tiles.verify_entry_bundle(bundle, hashes + bytes(32))
+    # the leaf prefix matters: a hash without the 0x00 domain separation is not the tile's hash
+    plain = b"".join(sha(e) for e in entries)
+    with pytest.raises(VerificationError):
+        tiles.verify_entry_bundle(bundle, plain)
+    # malformed input is a parse error, not a verification one
+    with pytest.raises(TranscriptError):
+        tiles.verify_entry_bundle(bundle[:-1], hashes)
+
+
+def gz(data: bytes) -> bytes:
+    return gzip.compress(data, mtime=0)
+
+
+def test_gzip_body_decodes_and_identity_passes_through() -> None:
+    raw = bytes(range(256)) * 32
+    assert tiles.decode_body(gz(raw), "gzip") == raw
+    assert tiles.decode_body(gz(raw), " GZip ") == raw
+    assert tiles.decode_body(gz(raw), "x-gzip") == raw
+    assert tiles.decode_body(raw) == raw
+    assert tiles.decode_body(raw, None) == raw
+    assert tiles.decode_body(raw, "") == raw
+    assert tiles.decode_body(raw, "identity") == raw
+    assert tiles.decode_body(gz(gz(raw)), "gzip, gzip") == raw  # codings undone last to first
+    assert tiles.decode_body(gz(raw), "identity, gzip") == raw
+
+
+def test_gzip_decompression_bomb_is_refused_at_the_limit() -> None:
+    bomb = gz(bytes(10_000_000))
+    assert len(bomb) < 20_000  # about 1000:1
+    with pytest.raises(tiles.ContentEncodingError, match="limit"):
+        tiles.decode_body(bomb, "gzip", limit=1_000_000)
+    assert (
+        len(tiles.decode_body(bomb, "gzip", limit=10_000_000)) == 10_000_000
+    )  # exactly at the cap
+    with pytest.raises(tiles.ContentEncodingError):
+        tiles.decode_body(bomb, "gzip", limit=9_999_999)
+    with pytest.raises(tiles.ContentEncodingError, match="limit"):
+        tiles.decode_body(bytes(101), None, limit=100)  # the cap holds for an unencoded body too
+    assert tiles.MAX_DECODED_BODY == 64 * 1024 * 1024
+
+
+@pytest.mark.parametrize("encoding", ["br", "deflate", "zstd", "gzip, br", "compress"])
+def test_unknown_content_encoding_raises_loudly(encoding: str) -> None:
+    with pytest.raises(tiles.ContentEncodingError, match="not supported"):
+        tiles.decode_body(b"whatever", encoding)
+
+
+def test_corrupt_and_truncated_gzip_is_refused() -> None:
+    good = gz(b"x" * 1000)
+    with pytest.raises(tiles.ContentEncodingError):
+        tiles.decode_body(good[:-10], "gzip")  # truncated
+    with pytest.raises(tiles.ContentEncodingError):
+        tiles.decode_body(b"not gzip at all", "gzip")
+    with pytest.raises(tiles.ContentEncodingError):
+        tiles.decode_body(b"", "gzip")
+
+
+class EncodedTransport:
+    """A ``get`` returning ``(body, content_encoding)`` pairs."""
+
+    def __init__(self, served: dict[str, tuple[bytes, str | None]]) -> None:
+        self.served = served
+        self.asked: list[str] = []
+
+    async def __call__(self, url: str) -> tuple[bytes, str | None]:
+        self.asked.append(url)
+        if url not in self.served:
+            raise TileNotFoundError(url)
+        return self.served[url]
+
+
+def test_fetch_tile_decodes_gzip_and_the_legacy_get_still_works() -> None:
+    log = TiledLog(["https://a.example", "https://b.example"], spec="tlog-tiles")
+    bundle, hashes, _ = bundle_and_hashes(3)
+    path = "tile/entries/007.p/3"
+    # a gzip body sent without negotiation is decoded and then checked as a bundle
+    pairs = EncodedTransport({f"https://a.example/{path}": (gz(bundle), "gzip")})
+    assert run(tiles.fetch_tile(log, 7, 3, get=pairs, kind="entries")) == bundle
+    # the same compressed bytes with no header are not a bundle, so the prefix is not believed
+    hidden = EncodedTransport(
+        {
+            f"https://a.example/{path}": (gz(bundle), None),
+            f"https://b.example/{path}": (bundle, None),
+        }
+    )
+    assert run(tiles.fetch_tile(log, 7, 3, get=hidden, kind="entries")) == bundle
+    assert len(hidden.asked) == 2
+    # an unknown coding is a failure of that prefix; the next one is tried
+    odd = EncodedTransport(
+        {f"https://a.example/{path}": (bundle, "br"), f"https://b.example/{path}": (bundle, None)}
+    )
+    assert run(tiles.fetch_tile(log, 7, 3, get=odd, kind="entries")) == bundle
+    # and when no prefix has a usable body the coding error is what is raised
+    lone = TiledLog(["https://a.example"], spec="tlog-tiles")
+    only_odd = EncodedTransport({"https://a.example/tile/entries/007": (bundle, "br")})
+    with pytest.raises(tiles.ContentEncodingError):
+        run(tiles.fetch_tile(lone, 7, 256, get=only_odd, kind="entries"))
+    # a bomb served as a hash tile is refused, not inflated
+    hash_log = TiledLog(["https://a.example"])
+    bomb = EncodedTransport({"https://a.example/tile/0/001": (gz(bytes(100_000_000)), "gzip")})
+    with pytest.raises(tiles.ContentEncodingError):
+        run(tiles.fetch_tile(hash_log, 1, 256, get=bomb))
+    # the legacy contract: a plain ``async def get(url) -> bytes``
+    legacy = Transport({f"https://a.example/{path}": bundle})
+    assert run(tiles.fetch_tile(log, 7, 3, get=legacy, kind="entries")) == bundle
+    assert tiles.verify_entry_bundle(bundle, hashes)
+
+
+def test_balanced_prefixes_rotate_per_request_and_default_order_is_unchanged() -> None:
+    names = ["https://a.example", "https://b.example", "https://c.example"]
+    plain = TiledLog(names)
+    assert plain.order_prefixes() == plain.order_prefixes() == plain.prefixes
+    balanced = TiledLog(names, balance=True)
+    firsts = [balanced.order_prefixes()[0] for _ in range(6)]
+    assert firsts == [f"https://{h}.example" for h in "abcabc"]
+    assert set(balanced.order_prefixes()) == set(balanced.prefixes)  # every prefix stays reachable
+    # through fetch_tile: each tile starts on the next prefix, and a failure still falls through
+    log = TiledLog(["https://a.example", "https://b.example"], balance=True)
+    body = bytes(32)
+    served = {f"https://{h}.example/tile/0/00{i}.p/1": body for h in "ab" for i in range(4)}
+    transport = Transport(served)
+    for i in range(4):
+        assert run(tiles.fetch_tile(log, i, 1, get=transport)) == body
+    assert [u.split("/")[2] for u in transport.asked] == [
+        "a.example",
+        "b.example",
+        "a.example",
+        "b.example",
+    ]
+    down = Transport({"https://b.example/tile/0/009.p/1": body})
+    assert run(tiles.fetch_tile(log, 9, 1, get=down)) == body  # cursor sits on a; a is down
+    assert len(down.asked) == 2
+
+
+class Gate:
+    """A ``get`` that records overlap: both fallback requests must be in flight before either answers."""
+
+    def __init__(self, served: dict[str, bytes]) -> None:
+        self.served = served
+        self.asked: list[str] = []
+        self.inflight = 0
+        self.peak = 0
+
+    async def __call__(self, url: str) -> bytes:
+        self.asked.append(url)
+        self.inflight += 1
+        self.peak = max(self.peak, self.inflight)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        self.inflight -= 1
+        if url not in self.served:
+            raise TileNotFoundError(url)
+        return self.served[url]
+
+
+def test_parallel_fallback_requests_the_full_tile_without_waiting_for_the_partial() -> None:
+    log = TiledLog(["https://a.example"])
+    full = bytes(8192)
+    partial = bytes(32 * 100)
+    # partial gone: the full tile is what comes back, and both were asked at once
+    gate = Gate({"https://a.example/tile/0/005": full})
+    assert run(tiles.fetch_tile(log, 5, 100, get=gate, parallel_fallback=True)) == full
+    assert gate.peak == 2
+    # both there: the partial wins
+    url = "https://a.example/tile/0/005"
+    both = Gate({url: full, url + ".p/100": partial})
+    assert run(tiles.fetch_tile(log, 5, 100, get=both, parallel_fallback=True)) == partial
+    # neither: the failure is raised, as in the sequential path
+    with pytest.raises(TileNotFoundError):
+        run(tiles.fetch_tile(log, 5, 100, get=Gate({}), parallel_fallback=True))
+    # a full tile has no fallback to race
+    one = Gate({url: full})
+    assert run(tiles.fetch_tile(log, 5, 256, get=one, parallel_fallback=True)) == full
+    assert one.peak == 1
+    # the default stays sequential: the full tile is not asked for while the partial is served
+    sequential = Gate({url + ".p/100": partial})
+    assert run(tiles.fetch_tile(log, 5, 100, get=sequential)) == partial
+    assert sequential.asked == [url + ".p/100"]

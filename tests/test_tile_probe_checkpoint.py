@@ -161,3 +161,62 @@ def test_a_tile_the_library_refuses_yields_no_entries_and_a_note() -> None:
     assert probe.iter_tile_leaves(data, notes) == []
     assert len(notes) == 1
     assert "no entries" in notes[0]
+
+
+class FakeResponse:
+    def __init__(self, body: bytes, headers: dict[str, str]) -> None:
+        self._body = body
+        self.headers = headers
+
+    def __enter__(self) -> FakeResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def read(self, limit: int = -1) -> bytes:
+        return self._body[:limit] if limit >= 0 else self._body
+
+
+def test_the_probe_decodes_a_gzip_body_it_did_not_ask_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The request says identity, yet a log may gzip; the probe reads the header and never parses compressed bytes.
+
+    The body is INVENTED. `get` is driven through a patched `urlopen`, so no request is made.
+    """
+    import gzip
+
+    raw = b"not a real tile, bytes only " * 40
+    sent: list[Any] = []
+
+    def served(body: bytes, encoding: str | None) -> None:
+        headers = {"Content-Type": "application/octet-stream"}
+        if encoding:
+            headers["Content-Encoding"] = encoding
+
+        def fake_urlopen(request: Any, **_: Any) -> FakeResponse:
+            sent.append(request)
+            return FakeResponse(body, headers)
+
+        monkeypatch.setattr(probe.urllib.request, "urlopen", fake_urlopen)
+
+    served(gzip.compress(raw), "gzip")
+    wire: dict[str, Any] = {}
+    got, err = probe.get(
+        "https://log.example/tile/data/000", expect="application/octet-stream", wire=wire
+    )
+    assert err is None
+    assert got == raw
+    assert wire["content_encoding"] == "gzip"
+    assert wire["wire_octets"] == len(gzip.compress(raw))
+    assert (
+        sent[0].get_header("Accept-encoding") == "identity"
+    )  # the measurement request is unchanged
+    served(raw, None)
+    wire = {}
+    assert probe.get("https://log.example/tile/data/000")[0] == raw
+    assert wire == {}
+    served(b"zzz", "br")
+    got, err = probe.get("https://log.example/tile/data/000")
+    assert got == b""
+    assert err is not None
+    assert "br" in err

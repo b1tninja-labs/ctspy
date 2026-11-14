@@ -92,8 +92,18 @@ def _expand(url: str) -> list[str]:
     return [url]
 
 
-def get(url: str, expect: str | None = None) -> tuple[bytes, str | None]:
-    """GET with `Accept-Encoding: identity`, so the bytes we divide by are the bytes stored."""
+def get(
+    url: str, expect: str | None = None, wire: dict[str, Any] | None = None
+) -> tuple[bytes, str | None]:
+    """GET with `Accept-Encoding: identity`, so the bytes we divide by are the bytes stored.
+
+    The request still asks for identity, but a log "MAY use `Content-Encoding: gzip` with no negotiation"
+    and a client "MUST support" it (`c2sp:static-ct-api@09f3e51§Log entries`), so the response header is
+    read and the body is passed through `ctspy.tiles.decode_body` (bounded, and loud on an unknown coding)
+    before anything parses it: the bytes returned are always decoded. When the log did encode, `wire`
+    (if given) receives `content_encoding` and `wire_octets`, the size on the wire, so a caller that
+    divides by stored bytes can see that the figure is the decoded one and not what the log stores.
+    """
     last = "no candidate"
     for candidate in _expand(url):
         request = urllib.request.Request(  # noqa: S310
@@ -104,6 +114,7 @@ def get(url: str, expect: str | None = None) -> tuple[bytes, str | None]:
                 request, timeout=60.0, context=ssl.create_default_context()
             ) as response:
                 ctype = str(response.headers.get("Content-Type") or "")
+                encoding = str(response.headers.get("Content-Encoding") or "") or None
                 raw = response.read(MAX_TILE + 1)
         except urllib.error.HTTPError as exc:
             last = f"HTTP {exc.code}"
@@ -117,7 +128,13 @@ def get(url: str, expect: str | None = None) -> tuple[bytes, str | None]:
             return b"", f"Content-Type {ctype!r} is not {expect!r} ({len(raw)} octets)"
         if len(raw) > MAX_TILE:
             return raw, f"more than {MAX_TILE} octets"
-        return raw, None
+        try:
+            decoded = ct_tiles.decode_body(raw, encoding, limit=MAX_TILE)
+        except ct_tiles.ContentEncodingError as exc:
+            return b"", f"Content-Encoding {encoding!r}: {exc}"
+        if wire is not None and decoded is not raw:
+            wire.update(content_encoding=encoding, wire_octets=len(raw))
+        return decoded, None
     return b"", last
 
 
@@ -272,10 +289,17 @@ def tiled_logs(list_path: pathlib.Path) -> list[dict[str, Any]]:
 
 def measure(client_url: str, index: int, notes: list[str]) -> dict[str, Any] | None:
     """Fetch one data tile and reduce it to the numbers the harvest plan needs."""
-    raw, err = get(f"{client_url}/tile/data/{index}", expect="application/octet-stream")
+    wire: dict[str, Any] = {}
+    raw, err = get(f"{client_url}/tile/data/{index}", expect="application/octet-stream", wire=wire)
     if err:
         notes.append(f"tile/data/{index}: {err}")
         return None
+    if wire:
+        notes.append(
+            f"tile/data/{index}: sent Content-Encoding {wire['content_encoding']!r} despite "
+            f"Accept-Encoding: identity ({wire['wire_octets']} octets on the wire); "
+            "octets and bytes_per_entry are of the decoded tile"
+        )
     entries = iter_tile_leaves(raw, notes)
     if not entries:
         return None
@@ -286,6 +310,8 @@ def measure(client_url: str, index: int, notes: list[str]) -> dict[str, Any] | N
     return {
         "index": index,
         "octets": len(raw),
+        "wire_content_encoding": wire.get("content_encoding"),
+        "wire_octets": wire.get("wire_octets", len(raw)),
         "entries": len(entries),
         "bytes_per_entry": round(len(raw) / len(entries), 3),
         "our_gzip9_octets": compressed,
