@@ -178,7 +178,7 @@ def verify_inclusion(
     5). A verifier that returns True on a short path will happily confirm a leaf that was never
     logged, which is the entire crime CT exists to detect.
     """
-    if leaf_index >= tree_size:  # step 1
+    if leaf_index < 0 or leaf_index >= tree_size:  # step 1; a negative index is no position at all
         return False
     if len(leaf) != HASH_SIZE or len(root_hash) != HASH_SIZE:
         raise ProofFormatError("leaf and root hashes must be HASH_SIZE bytes")

@@ -143,6 +143,18 @@ def test_a_forged_inclusion_is_refused():
     assert not merkle.verify_inclusion(merkle.leaf_hash(entries[2]), 2, 7, honest, grown)
 
 
+def test_a_negative_leaf_index_is_refused():
+    """RFC 9162 section 2.1.3.2 step 1: the index must lie in [0, tree_size); a negative one is not a position."""
+    entries = [f"leaf-{i}".encode() for i in range(4)]
+    root = merkle.tree_hash(entries)
+    for honest_index in range(4):
+        path = merkle.inclusion_path(honest_index, entries)
+        leaf = merkle.leaf_hash(entries[honest_index])
+        assert merkle.verify_inclusion(leaf, honest_index, 4, path, root)
+        assert not merkle.verify_inclusion(leaf, honest_index - 4, 4, path, root)
+        assert not merkle.verify_inclusion(leaf, -1 - honest_index, 4, path, root)
+
+
 def test_a_truncated_history_is_refused():
     """The append-only claim: the older root must not pass as the newer one."""
     entries = [f"leaf-{i}".encode() for i in range(9)]
