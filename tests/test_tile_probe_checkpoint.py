@@ -97,3 +97,67 @@ def test_a_log_entry_without_a_key_is_unverifiable_not_failing() -> None:
         "verified": False,
         "reason": "the log list gives no submission_url or key",
     }
+
+
+# ---- the probe parses data tiles with the library ----------------------------------------------
+
+
+def _leaf(n: int, *, precert: bool, extensions: bytes) -> bytes:
+    """One TileLeaf built field by field from static-ct-api and RFC 6962 sec. 3.4 (invented content)."""
+    import hashlib
+    import struct
+
+    cert = bytes([0x30, 0x03, 0x02, 0x01, n % 256])
+    if precert:
+        signed = (
+            struct.pack(">H", 1)
+            + hashlib.sha256(b"issuer key %d" % n).digest()
+            + struct.pack(">I", len(cert))[1:]
+            + cert
+        )
+    else:
+        signed = struct.pack(">H", 0) + struct.pack(">I", len(cert))[1:] + cert
+    out = (
+        struct.pack(">Q", 1_700_000_000_000 + n)
+        + signed
+        + struct.pack(">H", len(extensions))
+        + extensions
+    )
+    if precert:
+        pre = b"precert-" + cert
+        out += struct.pack(">I", len(pre))[1:] + pre
+    fingerprints = hashlib.sha256(b"issuer").digest()
+    return out + struct.pack(">H", len(fingerprints)) + fingerprints
+
+
+def test_the_probe_uses_the_library_parser() -> None:
+    from ctspy import tiles
+
+    index_extension = b"\x00" + (5).to_bytes(2, "big") + (1234).to_bytes(5, "big")
+    data = (
+        _leaf(0, precert=False, extensions=index_extension)
+        + _leaf(1, precert=True, extensions=index_extension)
+        + _leaf(2, precert=False, extensions=b"")
+    )
+    notes: list[str] = []
+    entries = probe.iter_tile_leaves(data, notes)
+    assert notes == []
+    leaves = tiles.parse_data_tile(data)
+    assert len(entries) == len(leaves) == 3
+    assert [e["kind"] for e in entries] == ["x509", "precert", "x509"]
+    assert [e["leaf_index"] for e in entries] == [1234, 1234, None]
+    assert [e["leaf_index"] for e in entries] == [leaf.leaf_index for leaf in leaves]
+    assert [e["index"] for e in entries] == [0, 1, 2]
+    # every entry's reported size is the bytes it occupies in the tile
+    assert sum(e["encoded_bytes"] for e in entries) == len(data)
+    # no private parser is left in the tool: the library's is the only one
+    assert not hasattr(probe, "Reader")
+    assert probe.ct_tiles is tiles
+
+
+def test_a_tile_the_library_refuses_yields_no_entries_and_a_note() -> None:
+    data = _leaf(0, precert=False, extensions=b"") + b"\x00\x01"  # trailing garbage
+    notes: list[str] = []
+    assert probe.iter_tile_leaves(data, notes) == []
+    assert len(notes) == 1
+    assert "no entries" in notes[0]

@@ -41,6 +41,7 @@ __all__ = [
     "TileNotFoundError",
     "TileRef",
     "TiledLog",
+    "check_full_tiles",
     "fetch_tile",
     "format_index",
     "leaf_index_of",
@@ -48,6 +49,7 @@ __all__ = [
     "parse_hash_tile",
     "parse_index",
     "parse_tile_path",
+    "root_from_tiles",
     "subtree_hash",
     "tile_path",
     "tile_width",
@@ -250,6 +252,74 @@ def subtree_hash(hashes: Sequence[bytes]) -> bytes:
         return hashes[0]
     split = 1 << ((len(hashes) - 1).bit_length() - 1)
     return merkle.node_hash(subtree_hash(hashes[:split]), subtree_hash(hashes[split:]))
+
+
+TileSource = Callable[[int, int, int], bytes]
+
+
+def root_from_tiles(tree_size: int, get_tile: TileSource) -> bytes:
+    """Rebuild the root hash of a tree of ``tree_size`` leaves from its edge tiles (tlog-tiles, "Merkle Tree").
+
+    ``get_tile(level, index, width)`` returns the bytes of that hash tile; it is the caller's (a cache, or
+    :func:`fetch_tile` run by the caller's loop), and what it returns is checked here for length. Compare the
+    result with the root of a *verified* checkpoint of the same size: that comparison is what ties the tiles to
+    the log's signature.
+
+    Only the partial tile at each level is read. The peaks of a tree of ``s`` leaves are one perfect subtree
+    per set bit of ``s``; the bits ``8l`` to ``8l+7`` are the digit ``floor(s / 256**l) mod 256``, which is
+    exactly the width of the partial tile at level ``l``, and each of those peaks is the Merkle Tree Hash of an
+    aligned run of that tile's hashes. The peaks are then folded right to left (RFC 6962 section 2.1). A tree
+    of 256 leaves is therefore a partial tile of width 1 at level 1, as the specification's example says.
+
+    The full tiles are not needed for the root. :func:`check_full_tiles` checks them against the level above.
+    """
+    if tree_size < 0:
+        raise ValueError("a tree has no negative size")
+    if tree_size == 0:
+        return merkle.tree_hash([])
+    edges: dict[int, list[bytes]] = {}
+    peaks: list[bytes] = []
+    for height in range(tree_size.bit_length() - 1, -1, -1):
+        if not (tree_size >> height) & 1:
+            continue
+        level, within = divmod(height, 8)
+        if level not in edges:
+            width = (tree_size >> (8 * level)) % FULL_WIDTH
+            index = (tree_size >> (8 * level)) // FULL_WIDTH
+            edges[level] = parse_hash_tile(get_tile(level, index, width), width)
+        start = (tree_size >> (height + 1)) << (height + 1)  # leaf offset of this peak
+        position = (start >> (8 * level)) % FULL_WIDTH
+        peaks.append(subtree_hash(edges[level][position : position + (1 << within)]))
+    root = peaks[-1]
+    for peak in reversed(peaks[:-1]):
+        root = merkle.node_hash(peak, root)
+    return root
+
+
+def check_full_tiles(tree_size: int, get_tile: TileSource) -> int:
+    """Check every full tile of a tree against the hash that stands for it one level up; return how many.
+
+    "At level 1 and above, each hash in a tile is the Merkle Tree Hash of a full tile at the level below":
+    full tile ``(l, n)`` must hash (by :func:`subtree_hash`) to hash ``n mod 256`` of tile
+    ``(l + 1, n // 256)``, full or partial. A mismatch raises :class:`VerificationError`. Together with
+    :func:`root_from_tiles` matching a verified checkpoint this ties the whole tile set to the root, which the
+    edge tiles alone do not do for the interior.
+    """
+    checked = 0
+    for ref in tiles_for_tree(tree_size, max_level=MAX_LEVEL_TLOG_TILES):
+        if ref.partial:
+            continue
+        parent_index, slot = divmod(ref.index, FULL_WIDTH)
+        parent_width = tile_width(tree_size, ref.level + 1, parent_index)
+        parent = parse_hash_tile(get_tile(ref.level + 1, parent_index, parent_width), parent_width)
+        child = parse_hash_tile(get_tile(ref.level, ref.index, FULL_WIDTH), FULL_WIDTH)
+        if subtree_hash(child) != parent[slot]:
+            raise VerificationError(
+                f"tile {ref.level}/{ref.index} does not hash to entry {slot} of tile "
+                f"{ref.level + 1}/{parent_index}"
+            )
+        checked += 1
+    return checked
 
 
 # ---- data tiles ----------------------------------------------------------------------------------

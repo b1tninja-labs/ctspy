@@ -334,3 +334,71 @@ def test_fetch_tile_checks_data_tiles_by_entry_count() -> None:
         run(tiles.fetch_tile(log, 0, 256, get=Transport({}), level=6))
     with pytest.raises(ValueError, match="prefix"):
         TiledLog([])
+
+
+# ---- the checkpoint root from the tiles --------------------------------------------------------
+
+
+def tile_store(size: int) -> tuple[dict[tuple[int, int, int], bytes], bytes]:
+    """Every hash tile of a tree of ``size`` entries, built level by level, and the tree's own root."""
+    entries = [b"e%d" % i for i in range(size)]
+    level_hashes = [[merkle.leaf_hash(e) for e in entries]]
+    while len(level_hashes[-1]) >= 256:
+        below = level_hashes[-1]
+        level_hashes.append(
+            [tiles.subtree_hash(below[i : i + 256]) for i in range(0, len(below) - 255, 256)]
+        )
+    store = {}
+    for ref in tiles.tiles_for_tree(size):
+        start = ref.index * 256
+        store[(ref.level, ref.index, ref.width)] = b"".join(
+            level_hashes[ref.level][start : start + ref.width]
+        )
+    return store, merkle.tree_hash(entries)
+
+
+class Store:
+    def __init__(self, store: dict[tuple[int, int, int], bytes]) -> None:
+        self.store = store
+        self.asked: list[tuple[int, int, int]] = []
+
+    def __call__(self, level: int, index: int, width: int) -> bytes:
+        self.asked.append((level, index, width))
+        return self.store[(level, index, width)]
+
+
+@pytest.mark.parametrize("size", [1, 2, 3, 255, 256, 257, 511, 513, 65_535, 65_536, 65_537, 70_000])
+def test_tiles_rebuild_the_checkpoint_root(size: int) -> None:
+    store, root = tile_store(size)
+    source = Store(store)
+    assert tiles.root_from_tiles(size, source) == root
+    # only the partial tile at each level is read, which is all a verified checkpoint requires
+    assert all(width < 256 for _, _, width in source.asked)
+    assert len(source.asked) == len({level for level, _, _ in source.asked})
+
+
+def test_an_empty_tree_has_the_hash_of_nothing_as_its_root() -> None:
+    assert tiles.root_from_tiles(0, Store({})) == sha(b"")
+
+
+def test_a_wrong_edge_tile_changes_the_root_and_a_short_one_is_refused() -> None:
+    store, root = tile_store(300)
+    forged = dict(store)
+    forged[(0, 1, 44)] = bytes(32) + forged[(0, 1, 44)][32:]
+    assert tiles.root_from_tiles(300, Store(forged)) != root
+    short = dict(store)
+    short[(0, 1, 44)] = short[(0, 1, 44)][:-32]
+    with pytest.raises(TranscriptError):
+        tiles.root_from_tiles(300, Store(short))
+    with pytest.raises(ValueError, match="negative"):
+        tiles.root_from_tiles(-1, Store({}))
+
+
+def test_full_tiles_are_checked_against_the_level_above() -> None:
+    store, _ = tile_store(70_000)
+    assert tiles.check_full_tiles(70_000, Store(store)) == 273 + 1
+    forged = dict(store)
+    tile = forged[(0, 5, 256)]
+    forged[(0, 5, 256)] = tile[:-32] + bytes(32)
+    with pytest.raises(VerificationError, match="tile 0/5 does not hash"):
+        tiles.check_full_tiles(70_000, Store(forged))

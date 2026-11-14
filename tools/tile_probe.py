@@ -52,9 +52,9 @@ from typing import Any
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from ctspy import checkpoint as ct_checkpoint
-from ctspy.entry import PrecertEntry, TimestampedEntry, X509Entry
+from ctspy import tiles as ct_tiles
+from ctspy.entry import TimestampedEntry, X509Entry
 from ctspy.errors import CtspyError
-from ctspy.transcript import Reader
 
 DEFAULT_LIST = (
     pathlib.Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "loglist" / "log_list.json"
@@ -183,54 +183,44 @@ def tile_entry_key(ts_entry: TimestampedEntry) -> tuple[bytes, str]:
 
 
 def iter_tile_leaves(data: bytes, notes: list[str]) -> list[dict[str, Any]]:
-    """Parse a data tile as a bare sequence of TileLeaf structures, stopping at the first doubt.
+    """Parse a data tile with `ctspy.tiles.parse_data_tile` (static-ct-api, "Log entries").
 
-    TileLeaf is a `TimestampedEntry`, then the submitted Precertificate *only* when the entry is a
-    precert, then a vector of 32-byte issuer fingerprints. There is no TranscriptItem framing and no
-    per-entry length: the first byte of a real tile is 0x00, the high byte of a uint64 timestamp,
-    where `0x06 0x08` would have been. Entries follow one another and the entry type inside
-    `TimestampedEntry` is what decides which shape comes next. Parsing stops rather than
-    resynchronises, because a tile whose third entry will not parse is a finding about our reading
-    of the format, and guessing past it would silently truncate the sample.
+    The library parser is strict and all-or-nothing: a tile that does not parse to its last byte is a
+    finding about our reading of the format (or about the log), so it is reported in `notes` and yields
+    no entries rather than a truncated sample that would look like a measurement. Each entry carries its
+    position in the tile (`index`) and the `leaf_index` extension's value when the log supplies one
+    (`None` when absent, or when the extension is malformed, with a note).
     """
+    try:
+        leaves = ct_tiles.parse_data_tile(data)
+    except CtspyError as exc:
+        notes.append(
+            f"data tile failed to parse ({type(exc).__name__}: {str(exc)[:160]}); no entries"
+        )
+        return []
     entries: list[dict[str, Any]] = []
-    total = len(data)
-    pos = 0
-    while pos < total:
-        reader = Reader(data[pos:], what="data tile")
+    for position, leaf in enumerate(leaves):
+        ts_entry = leaf.timestamped_entry
         try:
-            ts_entry = TimestampedEntry.parse(reader)
-            pre_certificate = (
-                reader.opaque(length_bytes=3, minimum=1, maximum=16777215)
-                if isinstance(ts_entry.entry, PrecertEntry)
-                else b""
-            )
-            chain = reader.opaque(length_bytes=2, minimum=0, maximum=65535)
-            consumed = total - pos - reader.remaining()
-        except Exception as exc:
-            notes.append(
-                f"entry {len(entries)} at offset {pos} failed to parse "
-                f"({type(exc).__name__}: {str(exc)[:120]}); stopped"
-            )
-            break
-        if len(chain) % 32:
-            notes.append(
-                f"entry {len(entries)} has a {len(chain)}-byte chain, not a whole number of "
-                "32-byte fingerprints; stopped"
-            )
-            break
-        pos += consumed
+            leaf_index = leaf.leaf_index
+        except CtspyError as exc:
+            notes.append(f"entry {position}: leaf_index extension refused ({str(exc)[:120]})")
+            leaf_index = None
         key, entry_kind = tile_entry_key(ts_entry)
         entries.append(
             {
-                "index": len(entries),
+                "index": position,
+                "leaf_index": leaf_index,
                 "timestamp": ts_entry.timestamp,
                 "timestamp_iso": _iso(ts_entry.timestamp),
                 "kind": entry_kind,
                 "entry_key": key.hex(),
-                "pre_certificate_bytes": len(pre_certificate),
-                "issuer_fingerprints": [chain[i : i + 32].hex() for i in range(0, len(chain), 32)],
-                "encoded_bytes": consumed,
+                "pre_certificate_bytes": len(leaf.pre_certificate or b""),
+                "issuer_fingerprints": [fingerprint.hex() for fingerprint in leaf.chain],
+                "encoded_bytes": len(leaf.raw_entry)
+                + (len(leaf.pre_certificate) + 3 if leaf.pre_certificate is not None else 0)
+                + 2
+                + 32 * len(leaf.chain),
             }
         )
     return entries
