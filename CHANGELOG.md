@@ -12,13 +12,75 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 - `ctspy.checkpoint`: C2SP signed notes and transparency-log checkpoints (signed-note, tlog-checkpoint and
   static-ct-api "Checkpoints", read at commit `09f3e51`): strict note and checkpoint parsing, vkeys, and
   verification with Ed25519 (type 0x01) and RFC 6962 tree head (type 0x05) signatures, applying the specification's
-  rules for unknown, failing and absent signers. Types 0x02, 0x04 and 0x06 are refused by name, not skipped.
+  rules for unknown, failing and absent signers. Type 0x02 is refused by name, not skipped; 0x04 and 0x06 are below.
+- `checkpoint`: type 0x04, the timestamped Ed25519 checkpoint cosignature (`ed25519_cosigner_verifier`; the signed
+  message is `cosignature/v1`, `time <decimal>`, then the note text), and type 0x06, the timestamped ML-DSA-44
+  cosignature (`mldsa44_cosigner_verifier`; a 1312-byte key, a uint64 timestamp and a 2420-byte signature over the
+  cosigned subtree from 0 to the tree size), plus `verify_subtree_cosignature` for the subtree form that travels
+  outside a note. `parse_vkey` reads all three key types. ML-DSA-44 needs `cryptography` 48.0.0 or newer under
+  `sigwire[verify]`; on an older backend sigwire's `Unsupported` comes through rather than a forgery verdict, the
+  0x06 tests skip with the backend's reason, and CI sets `CTSPY_REQUIRE_MLDSA=1` so a skip there fails. No C2SP
+  document or witness publishes a 0x06 signature, so those signatures are made in the tests (only the primitive
+  has third-party vectors, in `sigwire`); the row stays partial in ROADMAP.md.
+- `client.add_chain` (`add-chain` and `add-pre-chain`, RFC 6962 sections 4.1 and 4.2 with erratum 3686): sans-IO,
+  the caller supplies `post(url, body)`. The endpoint follows the poison extension, a precertificate after the
+  first chain element is refused before anything is sent, the answer is read strictly into a v1 SCT, a non-v1
+  `sct_version` comes back undecided, and with the log's key the SCT is verified over the leaf rebuilt from the
+  chain, raising on failure. A Precertificate Signing Certificate as `chain[1]` leaves the SCT `verified=None`
+  because the section 3.2 TBS rewrite is not rebuilt. The six real SCTs of `live-sct-signatures.json` are
+  verified through `add-pre-chain` over precertificates rebuilt from their final certificates; the x509 and
+  signing-certificate cases are synthetic, and no live submission was made.
+- `monitor.watch`: one pass of the RFC 6962 section 5.3 loop. It verifies `get-sth`, refuses a smaller head or a
+  same-size head with another root, pages through `get-entries` accepting the short answers section 4.6 permits,
+  and hands entries to the sink only after they fold to the signed root. The cursor is the compact frontier (one
+  hash per set bit of the size) as JSON, checked on load; `max_entries` bounds a backlog with a consistency proof
+  from an intermediate size, which Xenon2026h2 serves although section 4.4 says both sizes must be from existing
+  STHs (`docs/interop.md`). Tested by replaying 41 real Xenon2026h2 leaves and the log's own consistency proofs;
+  the shrink, fork and pass-to-head cases are synthetic. Not run against a live log.
+- `tilewatch.watch_tiles`: the equivalent for a static-ct-api or tlog-tiles log, which has no `get-entries`. It
+  verifies the checkpoint (the origin is required, since a type-0x05 signature does not cover it), fetches the
+  level-0 hash tiles, proves consistency by extending the previous frontier over the new hashes and folding to
+  the signed root, rebuilds the root from the edge tiles, and delivers entries only after proof.
+  `defer_partial=k` withholds a trailing partial data tile for at most `k` passes. Checkpoints and tiles are
+  invented; a first pass is linear in the size of the log.
+- `issuers`: `issuer_path`, `fetch_issuer` and `chain_of` for a static log's issuer certificates by SHA-256
+  fingerprint (static-ct-api "Issuers"). The fingerprint is validated before a request, each URL prefix is tried
+  in order, and only one strict DER certificate that hashes to the fingerprint is accepted. The test
+  certificates are real leaves standing in for issuers; the transport is invented.
+- `sctaudit`: `find_leaf_index`, `audit_tile`, `audit_leaf` and `audit_sct` check an SCT from a static log
+  against the data-tile entry its `leaf_index` names (timestamp, extensions and, under a pinned key, the
+  signature over the tile's own `timestamped_entry`). The verdict is the `sct.EmbeddedResult` triple: an unpinned
+  log is undecided, never success. It does not tie the tile to a checkpoint, which is the caller's or
+  `tilewatch`'s. All tile data is invented and the key generated.
+- `tiles`: `TiledLog.spec` binds a log to `"static-ct-api"` (levels 0 to 5, data tiles) or `"tlog-tiles"` (levels 0
+  to 63, entry bundles), `fetch_tile` refuses the other document's entry kind before any request, and
+  `parse_entry_bundle` reads uint16 length-prefixed bundles strictly to the last byte. `verify_entry_bundle`
+  checks each bundle entry's leaf hash against the level-0 tile. `decode_body` gunzips `gzip` and `x-gzip` bodies
+  (refusing unknown codings, corrupt gzip and anything over 64 MiB), and `fetch_tile` accepts `get` returning
+  bytes or `(body, content_encoding)`. Prefix balancing (`TiledLog(balance=True)`) and the parallel full-tile
+  fallback (`fetch_tile(parallel_fallback=True)`) are opt-in and off by default, so existing callers keep their
+  first-prefix order and download cost. All tile data is invented.
+- `certscan`: `extended_key_usage` (strict, RFC 5280 section 4.2.1.12), `issuer_name` and `subject_name` (the exact
+  DER octets of the names).
 - `sct.verify_embedded`: checks every embedded SCT of a served chain, rebuilding the signed entry from the chain
   alone; an unpinned log is `verified=None`, never false. `certscan.subject_public_key_info` supplies the issuer key
   hash input.
 - `docs/rfc-map.md`: RFC 5246's ten verified errata read against the code (none changes a byte ctspy handles).
 
 ### Changed
+
+- `sct.verify_embedded` no longer takes `chain[1]` as the leaf's issuer, because RFC 9846 section 4.5.1 says a
+  following certificate only SHOULD certify the one before it and that extraneous certificates and arbitrary
+  orderings are to be tolerated; a misordered chain used to read as a forged SCT. Every other certificate of the
+  chain is tried as the issuer. If one verifies the result is `True`. If none does it is `False` only when a
+  certificate named as the leaf's issuer (`certscan.issuer_name`, `subject_name`) is present and is not what the log
+  signed over; otherwise the issuer may have been omitted and the result is `None`, never `False`. A `[leaf, leaf]`
+  chain that was `False` is now `None`.
+- `merkle.verify_inclusion` refuses a negative `leaf_index`; before, leaf 2 of 4 verified at -2.
+- The tests read and build X.509 with `asn1core` rather than `cryptography.x509`. `asn1core` is a sibling checkout
+  and a test dependency only; the installed package does not import it.
+- `tests/fixtures/xenon2026h2-sth.json` and `argon2026h2-sth.json` carried a `fetched_utc` that predates their signed
+  heads, so it was impossible; it is now `null` with a note giving the bounds. The responses are unchanged.
 
 - ECDSA verification moved to `sigwire.verify` (`sigwire[verify]`, now the one runtime dependency; a sibling
   checkout found through `pyproject.toml`). `ctspy/ecdsa.py` keeps the CT-specific SPKI and DER readers; the

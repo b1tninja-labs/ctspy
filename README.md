@@ -9,7 +9,7 @@
 code is implemented and tested against real logs, and so are tile fetching (sans-IO, against the C2SP
 static-ct-api and tlog-tiles layouts) and the v1 submission client (`client.add_chain`, sans-IO, its SCT
 verified against the chain sent), and one pass of the v1 monitor loop (`monitor.watch`, with a durable
-compact-frontier cursor), and the tiled-log counterparts: `tilewatch` (follow a static-ct-api or tlog-tiles log from verified checkpoints and tiles), `issuers` (a data-tile entry's chain by fingerprint) and `sctaudit` (an SCT checked by its `leaf_index`). The policy stub is not: it raises `NotImplementedError` rather than answering. Read
+compact-frontier cursor), and the tiled-log counterparts: `tilewatch` (follow a static-ct-api or tlog-tiles log from verified checkpoints and tiles), `issuers` (a data-tile entry's chain by fingerprint) and `sctaudit` (an SCT checked by its `leaf_index`). The policy stub and the command line are not: they refuse (`NotImplementedError`, and a non-zero exit) rather than answering. Read
 [ROADMAP.md](ROADMAP.md) for which rows are done and which test pins each.
 
 ctspy -- certificate transparency verification in Python
@@ -33,13 +33,13 @@ What this project intends to add:
 - SCT parsing from the TLS extension, from X.509 and from OCSP, and signature verification against log keys
 - signed tree head verification and the static Merkle tree with hashed leaf prefixes
 - inclusion and consistency proof validation, including the empty tree and single leaf edges
-- log storage tile fetching with cache control and mirror fallback
+- log storage tile fetching with mirror fallback (cache control is the transport's)
 - a monitor that watches issued certificates and diffs them against what logs claim
 
 What works today, as of 2026-11-05 - the list above is the plan, this is the code:
 
-- v1 and v2 signed tree heads, parsed and verified: transcript, ECDSA P-256 in pure Python, no
-  third-party crypto
+- v1 and v2 signed tree heads, parsed and verified: transcript, and ECDSA P-256 through `sigwire.verify` (the
+  curve arithmetic is `cryptography`'s, not ours)
 - the static Merkle tree, both algorithms the specification gives, plus inclusion and consistency proof
   validation with the ragged-tree edges covered
 - v1 tree leaves (`MerkleTreeLeaf`, x509 and precert entries) and v1 SCTs: wire parsing, list parsing,
@@ -55,6 +55,12 @@ What works today, as of 2026-11-05 - the list above is the plan, this is the cod
   signature with a pure-Python RSA public operation, so a journaled snapshot stays checkable without trusting the
   transport. It verifies a document and says nothing about whether a certificate is compliant - deciding that is
   the platform's job, see "What it does not do".
+- C2SP signed notes and checkpoints (`checkpoint`): Ed25519 (0x01), the timestamped Ed25519 cosignature (0x04),
+  RFC 6962 tree head signatures (0x05) and ML-DSA-44 cosignatures (0x06, which needs `cryptography` 48.0.0 or
+  newer under `sigwire`). The 0x06 signatures are made in the tests: no log or witness publishes one yet.
+- tile hashing and decoding (`tiles`): entry bundles checked against level-0 tiles, gzip bodies decoded, and opt-in
+  prefix balancing and parallel full-tile fallback. The tile, checkpoint, `tilewatch`, `issuers` and `sctaudit`
+  data is invented; no live tiled log has been read.
 
 Not built: v2 `TransItem` and v2 SCTs, v2 submission and monitoring, and policy - partly
 because RFC 9162's v2 has no deployed log to verify against yet.
@@ -80,11 +86,13 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | Module | Responsibility |
 |---|---|
 | `sct` | v1 timestamp structure, list parsing, signature verification and `verify_embedded` over a served chain (RFC 6962 section 3.2; RFC 9162's v2 is not implemented) |
-| `checkpoint` | C2SP signed notes and checkpoints: parsing, vkeys, Ed25519 and RFC 6962 tree head signatures (static-ct-api) |
-| `certscan` | the embedded SCT list and precertificate TBS, located by DER structure (RFC 6962 sections 3.2, 3.3) |
+| `checkpoint` | C2SP signed notes and checkpoints: parsing, vkeys, Ed25519 (0x01, 0x04), RFC 6962 tree head (0x05) and ML-DSA-44 (0x06) signatures, subtree cosignatures |
+| `certscan` | the embedded SCT list and precertificate TBS, plus the SPKI, issuer and subject names and extended key usage, located by DER structure (RFC 6962 sections 3.2, 3.3) |
 | `entry` | `MerkleTreeLeaf`, leaf hashes and `extra_data` (RFC 6962 sections 3.1, 4.6) |
 | `sth` | signed tree heads, timestamps and the STH consistency rule (RFC 9162) |
 | `merkle` | static Merkle trees, leaf and node hash prefixes, proof validation (RFC 9162) |
+| `transcript` | the TLS-style wire reader and writer every artifact is parsed with: strict integer widths and length prefixes, no trailing bytes |
+| `errors` | `CtspyError`, and `VerificationError` (understood and not genuine) kept apart from the parse errors (never an artifact) |
 | `ecdsa` | the CT edge around `sigwire.verify`: strict SPKI and DER-signature reading, `log_id`, and `verify_sha256` |
 | `tiles` | log storage tiles: paths, sans-IO fetching, data-tile parsing and tile hashes to a root (static-ct-api and tlog-tiles, outside the RFC series) |
 | `client` | `add-chain` and `add-pre-chain`, sans-IO, with the returned SCT verified over the chain sent (RFC 6962 sections 4.1, 4.2) |
@@ -93,6 +101,7 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | `issuers` | a static log's issuer certificates by fingerprint, checked to hash to it |
 | `sctaudit` | an SCT from a static log checked against the entry its `leaf_index` names |
 | `policy` | stub: which logs and artifacts a deployment will accept (a non-goal below; see ROADMAP) |
+| `cli` | the `ctspy` command: a stub that prints usage and exits 2 |
 | `loglist` | verifying Chrome's signed log list (not RFC 9162 - a platform mechanism a monitor has to check) |
 
 ## What it does not do
@@ -108,7 +117,8 @@ One runtime dependency, `sigwire[verify]` (a sibling checkout until it is publis
 over the `cryptography` package for ECDSA verification: the portfolio rule is that cryptographic primitives
 may come from `cryptography` and that ASN.1, X.509 and every wire format stay our own code. Certificate
 walking is in-tree (`certscan`), and so are the SPKI and signature readers in `ecdsa`. `cryptography` is
-also a development dependency, the oracle for the tests.
+also a development dependency, the oracle for the tests, and `asn1core` (a sibling checkout) is a test-only
+dependency, the independent X.509 reader and builder; the installed package does not import it.
 
 ## Install
 

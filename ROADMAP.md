@@ -175,7 +175,10 @@ the code existing. Coverage in `pyproject.toml` ratchets in the same commit.
 - [x] interoperability evidence recorded in `docs/` against a non-Python implementation
       (`docs/interop.md`: 23 operational logs across 5 operators, production consistency proofs against
       roots this library computed itself, 15 SCTs from live certificates)
-- [ ] `tools/check_dist.py` proves the wheel ships the fixtures the README promises
+- [x] `tools/check_dist.py` proves the wheel and sdist ship what the README promises (run 2026-11-14 against a build made
+      outside the repository: 28 wheel entries, 77 sdist files, all 14 fixtures; it fails on a wheel without `py.typed` or
+      a module, on a stale or altered module, on wrong dependency metadata, on scratch files, on an sdist without a
+      fixture, and on a missing or empty directory)
 - [ ] version 0.1.0 tagged, trusted publisher configured, README badges uncommented
 
 ## Board projection
