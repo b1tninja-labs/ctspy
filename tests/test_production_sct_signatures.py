@@ -20,8 +20,7 @@ import json
 import pathlib
 
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import serialization
+from asn1core import certificate_parts
 
 from ctspy import sct
 from ctspy.ecdsa import EcdsaKey
@@ -95,11 +94,8 @@ def strip_sct_extension(tbs: bytes) -> bytes:
 
 
 def spki(cert_der: bytes) -> bytes:
-    return (
-        x509.load_der_x509_certificate(cert_der)
-        .public_key()
-        .public_bytes(serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
-    )
+    """The issuer's SubjectPublicKeyInfo as stored in the certificate, read by asn1core (not by ctspy)."""
+    return certificate_parts(cert_der).subject_public_key_info
 
 
 def leaf_for(tbs: bytes, issuer_hash: bytes, timestamp: int) -> MerkleTreeLeaf:

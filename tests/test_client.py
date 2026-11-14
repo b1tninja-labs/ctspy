@@ -20,12 +20,12 @@ import datetime
 import hashlib
 import json
 import pathlib
+import secrets
 
 import pytest
-from cryptography import x509
+from asn1core import build
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.x509.oid import NameOID
 
 from ctspy import certscan, client, sct
 from ctspy.ecdsa import EcdsaKey
@@ -39,6 +39,8 @@ FIXTURE = json.loads(
 )
 CASES = FIXTURE["cases"]
 LOG = "https://log.example/prefix/"
+# RFC 5758 section 3.2: ecdsa-with-SHA256, parameters absent.
+ECDSA_WITH_SHA256 = "1.2.840.10045.4.3.2"
 # RFC 6962 section 3.1 paragraph 2: critical extension 1.3.6.1.4.1.11129.2.4.3 whose value is ASN.1 NULL.
 POISON = bytes.fromhex("3013060a2b06010401d679020403" + "0101ff" + "04020500")
 
@@ -158,27 +160,35 @@ def _certificate(
     key: ec.EllipticCurvePrivateKey,
     signer: ec.EllipticCurvePrivateKey,
     *,
-    eku: list[x509.ObjectIdentifier] | None = None,
+    eku: list[str] | None = None,
     poison: bool = False,
 ) -> bytes:
-    """SYNTHETIC: a P-256 certificate generated here."""
+    """SYNTHETIC: a P-256 certificate built with `asn1core.build` and signed with a generated key.
+
+    asn1core encodes and never signs: `cryptography` only makes the ECDSA signature over the TBS bytes.
+    """
     now = datetime.datetime(2026, 11, 1, tzinfo=datetime.UTC)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, subject)])
-    builder = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now)
-        .not_valid_after(now + datetime.timedelta(days=30))
-        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-    )
+    name = build.name(("CN", subject))
+    extensions = [build.basic_constraints(critical=True)]
     if eku:
-        builder = builder.add_extension(x509.ExtendedKeyUsage(eku), critical=False)
+        extensions.append(build.extended_key_usage(*eku))
     if poison:
-        builder = builder.add_extension(x509.PrecertPoison(), critical=True)
-    return builder.sign(signer, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+        # RFC 6962 section 3.1 paragraph 2: critical, extnValue an ASN.1 NULL.
+        extensions.append(build.extension(certscan.POISON_OID, build.null(), critical=True))
+    algorithm = build.algorithm_identifier(ECDSA_WITH_SHA256)
+    tbs = build.tbs_certificate(
+        serial=secrets.randbits(63) | 1,
+        signature_algorithm=algorithm,
+        issuer=name,
+        not_before=now,
+        not_after=now + datetime.timedelta(days=30),
+        subject=name,
+        subject_public_key_info=key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ),
+        extensions=extensions,
+    )
+    return build.certificate(tbs, algorithm, signer.sign(tbs, ec.ECDSA(hashes.SHA256())))
 
 
 def _signed_sct(
@@ -243,7 +253,7 @@ async def test_a_precertificate_after_the_first_element_is_refused_before_sendin
 
 async def test_a_precertificate_signing_certificate_leaves_the_sct_undecided() -> None:
     """SYNTHETIC: with a section 3.1 Precertificate Signing Certificate as chain[1] the log rewrites the TBS."""
-    psc_oid = x509.ObjectIdentifier(certscan.PRECERT_SIGNING_OID)
+    psc_oid = certscan.PRECERT_SIGNING_OID
     ca = ec.generate_private_key(ec.SECP256R1())
     psc_key = ec.generate_private_key(ec.SECP256R1())
     psc = _certificate("psc.example", psc_key, ca, eku=[psc_oid])
@@ -341,7 +351,7 @@ async def test_a_malformed_response_is_refused(body: bytes) -> None:
 
 def test_an_extended_key_usage_that_is_not_a_sequence_of_oids_is_refused() -> None:
     ca = ec.generate_private_key(ec.SECP256R1())
-    good = _certificate("eku.example", ca, ca, eku=[x509.ObjectIdentifier("1.3.6.1.5.5.7.3.1")])
+    good = _certificate("eku.example", ca, ca, eku=["1.3.6.1.5.5.7.3.1"])
     assert certscan.extended_key_usage(good) == ("1.3.6.1.5.5.7.3.1",)
     # 06 08 2b06010505070301 is the serverAuth OID; turn its tag into an INTEGER inside the EKU SEQUENCE.
     value = bytes.fromhex("300a06082b06010505070301")

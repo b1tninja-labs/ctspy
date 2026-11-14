@@ -14,6 +14,7 @@ import json
 import pathlib
 
 import pytest
+from asn1core import certificate_parts
 
 from ctspy import certscan, entry, sct
 from ctspy.certscan import CertScanError
@@ -102,15 +103,8 @@ def test_tbs_without_sct_drops_exactly_the_sct_extension() -> None:
 
 
 def spki_hash(der: bytes) -> bytes:
-    from cryptography import x509
-    from cryptography.hazmat.primitives import serialization
-
-    key = x509.load_der_x509_certificate(der).public_key()
-    return hashlib.sha256(
-        key.public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-        )
-    ).digest()
+    """An independent reading: asn1core's certificate walk, which keeps the stored SPKI octets."""
+    return hashlib.sha256(certificate_parts(der).subject_public_key_info).digest()
 
 
 def test_precert_tbs_equals_the_logged_precert_tbs() -> None:

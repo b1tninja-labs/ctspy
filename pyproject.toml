@@ -49,6 +49,11 @@ dev = [
   # changes must not. `sigwire[verify]` already brings `cryptography` in at runtime; it is declared here
   # too so the oracle stays declared if that ever changes.
   "cryptography",
+  # asn1core (a sibling checkout, found by the paths below and checked out by CI) is the tests' independent
+  # X.509 reader and certificate builder: the SPKI oracle beside certscan, and the synthetic certificates in
+  # test_client.py. It replaced `cryptography.x509` there, by the portfolio rule that ASN.1 and X.509 are our
+  # own code; `cryptography` keeps only the keys and signatures. Not a runtime dependency: ctspy's own DER
+  # walk (certscan) does not import it.
   # tools/check_dist.py cannot assert a wheel contains what the docs promise without
   # first being able to build one, so the build dependency belongs in the dev group.
   "build",
@@ -76,7 +81,7 @@ include = ["/ctspy/", "/tests/", "/docs/", "/README.md", "/ROADMAP.md", "/CHANGE
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = [".", "../sigwire"]
+pythonpath = [".", "../sigwire", "../asn1core"]
 asyncio_mode = "auto"
 addopts = "-ra"
 
@@ -122,4 +127,4 @@ warn_unused_ignores = true
 warn_redundant_casts = true
 no_implicit_optional = true
 ignore_missing_imports = true
-mypy_path = "../sigwire"
+mypy_path = "../sigwire,../asn1core"
