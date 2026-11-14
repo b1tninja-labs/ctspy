@@ -30,11 +30,14 @@ from dataclasses import dataclass
 from .errors import CtspyError
 
 __all__ = [
+    "EXTENDED_KEY_USAGE_OID",
     "POISON_OID",
+    "PRECERT_SIGNING_OID",
     "SCT_OID",
     "CertExtension",
     "CertScanError",
     "embedded_sct_list",
+    "extended_key_usage",
     "is_precertificate",
     "precert_tbs",
     "split_certificate",
@@ -45,6 +48,10 @@ __all__ = [
 
 SCT_OID = "1.3.6.1.4.1.11129.2.4.2"
 POISON_OID = "1.3.6.1.4.1.11129.2.4.3"
+# RFC 6962 section 3.1 paragraph 2: the Extended Key Usage of a Precertificate Signing Certificate.
+PRECERT_SIGNING_OID = "1.3.6.1.4.1.11129.2.4.4"
+# RFC 5280 section 4.2.1.12: id-ce-extKeyUsage ::= { id-ce 37 }.
+EXTENDED_KEY_USAGE_OID = "2.5.29.37"
 
 _SEQUENCE = 0x30
 _INTEGER = 0x02
@@ -241,6 +248,28 @@ def embedded_sct_list(der: bytes) -> bytes | None:
     if tag != _OCTET_STRING or end != len(found.value):
         raise CertScanError("the SCT extension value is not one inner OCTET STRING")
     return found.value[start:end]
+
+
+def extended_key_usage(der: bytes) -> tuple[str, ...] | None:
+    """The `KeyPurposeId`s of the certificate's Extended Key Usage extension, or None when it has none.
+
+    RFC 5280 section 4.2.1.12: `ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId`, each an
+    OBJECT IDENTIFIER. The value must be exactly that SEQUENCE, non-empty, holding OIDs only; anything else
+    raises `CertScanError`, because "no EKU" and "an EKU this walk could not read" are different answers.
+    """
+    found = _only(split_certificate(der)[1], EXTENDED_KEY_USAGE_OID)
+    if found is None:
+        return None
+    value = found.value
+    tag, start, end = _tlv(value, 0, len(value))
+    if tag != _SEQUENCE or end != len(value):
+        raise CertScanError("the Extended Key Usage value is not one SEQUENCE")
+    purposes = _children(value, start, end)
+    if not purposes or any(item[0] != _OID for item in purposes):
+        raise CertScanError(
+            "the Extended Key Usage SEQUENCE must hold one or more OBJECT IDENTIFIERs"
+        )
+    return tuple(_oid(value[item[2] : item[3]]) for item in purposes)
 
 
 def tbs_without_extension(der: bytes, oid: str) -> bytes:
