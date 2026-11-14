@@ -47,6 +47,10 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python: ["3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.os }}
+    # pip resolves the newest cryptography here (48.0.0 or later), which has ML-DSA-44, so the type-0x06
+    # cosignature tests must run: with this set, tests/test_mldsa_cosignature.py fails instead of skipping.
+    env:
+      CTSPY_REQUIRE_MLDSA: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

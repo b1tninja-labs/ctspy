@@ -85,7 +85,7 @@ def test_a_vkey_whose_key_id_is_not_the_formulas_is_refused() -> None:
         checkpoint.parse_vkey(SPEC_VKEY.replace("530d903a", "530d903b"))
 
 
-@pytest.mark.parametrize("kind", [0x02, 0x06])
+@pytest.mark.parametrize("kind", [0x02])
 def test_signature_types_whose_documents_were_not_read_are_refused_not_skipped(kind: int) -> None:
     material = base64.b64encode(bytes([kind]) + b"\x00" * 32).decode()
     with pytest.raises(NoteError, match="not supported"):

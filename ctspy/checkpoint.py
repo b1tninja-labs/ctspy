@@ -19,12 +19,16 @@ decide what a verifier may believe, and all three are enforced here:
 Supported signature types: `0x01` Ed25519 over the note text (verified through `sigwire.verify`), `0x04` the
 timestamped Ed25519 checkpoint cosignature of `c2sp:tlog-cosignature@09f3e51§Ed25519` (the signed message is
 `cosignature/v1`, `time <decimal>`, then the note text), and `0x05` the RFC 6962
-`TreeHeadSignature` wrapped as static-ct-api defines it (verified through `sth.verify`). Two assigned types are
-refused when a verifier is constructed, never skipped: `0x02` (ECDSA "as implemented by
-transparency-dev/witness", defined by code and not by a document) and `0x06` (timestamped ML-DSA-44; its
-specification is read, but the `cryptography` floor `sigwire[verify]` declares offers no ML-DSA, and ML-DSA is a
-primitive, so it is not written here). A verifier that quietly accepted a key it cannot use would turn a
-configuration mistake into "no signature verified" later.
+`TreeHeadSignature` wrapped as static-ct-api defines it (verified through `sth.verify`), and `0x06` the
+timestamped ML-DSA-44 checkpoint cosignature of `c2sp:tlog-cosignature@09f3e51§ML-DSA-44` and
+`c2sp:tlog-checkpoint@09f3e51§ML-DSA-44 Checkpoint Cosignatures` (a `CosignedSubtree` from 0 to the tree size,
+verified through `sigwire.verify.mldsa`). `verify_subtree_cosignature` checks the other ML-DSA-44 statement, a
+subtree cosignature (`c2sp:tlog-cosignature@09f3e51§Subtree cosignatures`), which travels outside a note.
+ML-DSA-44 needs `cryptography` 48.0.0 or newer underneath `sigwire[verify]`; on an older backend sigwire raises its
+`Unsupported`, naming that release, and ctspy lets it through rather than reporting a forgery. One assigned
+type is refused when a verifier is constructed, never skipped: `0x02` (ECDSA "as implemented by
+transparency-dev/witness", defined by code and not by a document). A verifier that quietly accepted a key it
+cannot use would turn a configuration mistake into "no signature verified" later.
 
 `from_sth` and `to_sth` are the conversion `c2sp:static-ct-api@09f3e51§Checkpoints` says a `get-sth` response allows
 "with knowledge of the origin line": no private key is involved, so neither makes a signature genuine. Verify
@@ -44,6 +48,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from sigwire.verify import eddsa as _eddsa
+from sigwire.verify import mldsa as _mldsa
 
 from . import sth as _sth
 from .ecdsa import EcdsaKey
@@ -53,6 +58,7 @@ from .transcript import Reader, TranscriptError
 __all__ = [
     "SIG_ED25519",
     "SIG_ED25519_COSIGNATURE",
+    "SIG_MLDSA44_COSIGNATURE",
     "SIG_RFC6962_TREE_HEAD",
     "Checkpoint",
     "NoteError",
@@ -60,10 +66,12 @@ __all__ = [
     "SignedNote",
     "VerifiedSignature",
     "Verifier",
+    "cosigned_subtree",
     "ed25519_cosigner_verifier",
     "ed25519_verifier",
     "from_sth",
     "key_id",
+    "mldsa44_cosigner_verifier",
     "parse_checkpoint",
     "parse_note",
     "parse_vkey",
@@ -74,18 +82,20 @@ __all__ = [
     "verify_checkpoint",
     "verify_note",
     "verify_static_log_checkpoint",
+    "verify_subtree_cosignature",
 ]
 
 SIG_ED25519 = 0x01
 SIG_ED25519_COSIGNATURE = 0x04
 SIG_RFC6962_TREE_HEAD = 0x05
+SIG_MLDSA44_COSIGNATURE = 0x06
 _DEFERRED = {
     0x02: "ECDSA note signatures are defined by transparency-dev/witness, not by signed-note",
-    0x06: (
-        "ML-DSA-44 cosignatures need an ML-DSA verifier, which the cryptography floor of "
-        "sigwire[verify] does not offer"
-    ),
 }
+# `c2sp:tlog-cosignature@09f3e51§ML-DSA-44`: `uint8 label[12] = "subtree/v1\n\0"`.
+_SUBTREE_LABEL = b"subtree/v1\n\x00"
+_MLDSA44_PUBLIC_KEY = 1312
+_MLDSA44_SIGNATURE = 2420
 
 _EM_DASH_PREFIX = "— "
 # `c2sp:signed-note@09f3e51§Format`: verifiers MUST accept at least 16 signatures and SHOULD apply a limit.
@@ -268,6 +278,24 @@ def ed25519_cosigner_verifier(name: str, public_key: bytes) -> Verifier:
     )
 
 
+def mldsa44_cosigner_verifier(name: str, public_key: bytes) -> Verifier:
+    """A type-0x06 verifier: a timestamped ML-DSA-44 checkpoint cosignature.
+
+    `c2sp:tlog-checkpoint@09f3e51§ML-DSA-44 Checkpoint Cosignatures`: the key ID is
+    SHA-256(name || "\\n" || 0x06 || the 1312-byte public key)[:4], the recommended formula.
+    """
+    if len(public_key) != _MLDSA44_PUBLIC_KEY:
+        raise NoteError(
+            f"an ML-DSA-44 public key is {_MLDSA44_PUBLIC_KEY} bytes, this one is {len(public_key)}"
+        )
+    return Verifier(
+        name,
+        key_id(name, SIG_MLDSA44_COSIGNATURE, public_key),
+        SIG_MLDSA44_COSIGNATURE,
+        public_key,
+    )
+
+
 def rfc6962_verifier(name: str, log_key: EcdsaKey) -> Verifier:
     """A type-0x05 verifier for a static CT log (static-ct-api): the key ID commits to the 32-byte `LogID`."""
     log_id = log_key.log_id
@@ -277,7 +305,7 @@ def rfc6962_verifier(name: str, log_key: EcdsaKey) -> Verifier:
 
 
 def parse_vkey(text: str) -> Verifier:
-    """Read a verifier key: Ed25519 (0x01) or an Ed25519 cosigner (0x04); see the module docstring.
+    """Read a verifier key: Ed25519 (0x01), an Ed25519 cosigner (0x04) or an ML-DSA-44 cosigner (0x06).
 
     The stated key ID must equal the one the formula gives, because the spec says the name and ID "MUST match
     those used in the signatures" and an ID that does not follow from the key is a transcription error.
@@ -301,6 +329,8 @@ def parse_vkey(text: str) -> Verifier:
         )
     if signature_type == SIG_ED25519_COSIGNATURE:
         verifier = ed25519_cosigner_verifier(name, public_key)
+    elif signature_type == SIG_MLDSA44_COSIGNATURE:
+        verifier = mldsa44_cosigner_verifier(name, public_key)
     elif signature_type == SIG_ED25519:
         verifier = ed25519_verifier(name, public_key)
     else:
@@ -316,7 +346,7 @@ def parse_vkey(text: str) -> Verifier:
 
 @dataclass(frozen=True, slots=True)
 class VerifiedSignature:
-    """A signature that verified, and the timestamp it carried (type 0x05 only; Ed25519 has none)."""
+    """A signature that verified, and the timestamp it carried (types 0x04, 0x05 and 0x06; 0x01 has none)."""
 
     verifier: Verifier
     timestamp: int | None = None
@@ -332,6 +362,8 @@ def _verify_one(
         return _verify_cosignature(verifier, note, signature)
     if verifier.signature_type == SIG_RFC6962_TREE_HEAD:
         return _verify_tree_head(verifier, note, signature)
+    if verifier.signature_type == SIG_MLDSA44_COSIGNATURE:
+        return _verify_mldsa_cosignature(verifier, note, signature)
     raise VerificationError(  # unreachable for the constructors above; a hand-built Verifier lands here
         f"signature type 0x{verifier.signature_type:02x} has no verifier in ctspy"
     )
@@ -358,6 +390,81 @@ def _verify_cosignature(
     if not _eddsa.verify_ed25519(verifier.public_key, message, signature.signature[8:]):
         return None
     return VerifiedSignature(verifier, timestamp)
+
+
+def cosigned_subtree(
+    cosigner_name: str, timestamp: int, log_origin: str, start: int, end: int, root_hash: bytes
+) -> bytes:
+    """The `CosignedSubtree` an ML-DSA-44 cosigner signs (`c2sp:tlog-cosignature@09f3e51§ML-DSA-44`).
+
+    `uint8 label[12] = "subtree/v1\\n\\0"; opaque cosigner_name<1..2^8-1>; uint64 timestamp;
+    opaque log_origin<1..2^8-1>; uint64 start; uint64 end; uint8 hash[32]`. A checkpoint cosignature is the
+    subtree from 0 to the tree size with the cosignature's timestamp; a subtree cosignature has timestamp 0, and
+    "If `start` is non-zero, `timestamp` will always be zero", which is refused here when broken.
+    """
+    name = cosigner_name.encode("utf-8")
+    origin = log_origin.encode("utf-8")
+    if not 1 <= len(name) <= 255 or not 1 <= len(origin) <= 255:
+        raise NoteError("the cosigner name and the log origin are 1 to 255 bytes each")
+    if not all(0 <= value <= _UINT64_MAX for value in (timestamp, start, end)):
+        raise NoteError("timestamp, start and end are uint64 values")
+    if start > end:
+        raise NoteError(f"a subtree from {start} to {end} is reversed")
+    if start and timestamp:
+        raise NoteError("a subtree that does not start at 0 is cosigned with timestamp 0")
+    if len(root_hash) != 32:
+        raise NoteError(f"the subtree hash is 32 bytes, this one is {len(root_hash)}")
+    return (
+        _SUBTREE_LABEL
+        + bytes([len(name)])
+        + name
+        + timestamp.to_bytes(8, "big")
+        + bytes([len(origin)])
+        + origin
+        + start.to_bytes(8, "big")
+        + end.to_bytes(8, "big")
+        + root_hash
+    )
+
+
+def _verify_mldsa_cosignature(
+    verifier: Verifier, note: SignedNote, signature: NoteSignature
+) -> VerifiedSignature | None:
+    """tlog-checkpoint, ML-DSA-44: `uint64 timestamp` then the 2420-byte signature over a `CosignedSubtree`.
+
+    The inputs "come from the first three lines of the checkpoint. Extension lines are ignored and not covered
+    by the signature". The cosigner name is the key name; the FIPS 204 context is the empty default, since the
+    specification sets none. As for 0x04, a future timestamp is returned, not refused.
+    """
+    if len(signature.signature) != 8 + _MLDSA44_SIGNATURE:
+        raise NoteError(
+            f"a type-0x06 signature body is a uint64 timestamp and {_MLDSA44_SIGNATURE} bytes, "
+            f"this one is {len(signature.signature)}"
+        )
+    checkpoint = parse_checkpoint(note.text)
+    timestamp = int.from_bytes(signature.signature[:8], "big")
+    message = cosigned_subtree(
+        verifier.name, timestamp, checkpoint.origin, 0, checkpoint.size, checkpoint.root_hash
+    )
+    if not _mldsa.verify_mldsa44(verifier.public_key, message, signature.signature[8:]):
+        return None
+    return VerifiedSignature(verifier, timestamp)
+
+
+def verify_subtree_cosignature(
+    verifier: Verifier, log_origin: str, start: int, end: int, root_hash: bytes, signature: bytes
+) -> bool:
+    """Is `signature` the ML-DSA-44 subtree cosignature by `verifier` of `[start, end)` with hash `root_hash`?
+
+    `c2sp:tlog-cosignature@09f3e51§Subtree cosignatures`: no timestamp, so the `CosignedSubtree` carries 0, and
+    the result is the bare 2420-byte signature value (no 8-byte prefix, unlike the checkpoint form). The
+    statement is that the subtree is consistent with the cosigner's views of the log; tying `root_hash` to the
+    log's tree is the caller's. Raises `NoteError` for a verifier that is not type 0x06 or a malformed subtree.
+    """
+    if verifier.signature_type != SIG_MLDSA44_COSIGNATURE:
+        raise NoteError("only ML-DSA-44 cosigners (type 0x06) make subtree cosignatures")
+    message = cosigned_subtree(verifier.name, 0, log_origin, start, end, root_hash)
+    return _mldsa.verify_mldsa44(verifier.public_key, message, signature)
 
 
 def _split_rfc6962_body(body: bytes) -> tuple[int, int, int, bytes]:
