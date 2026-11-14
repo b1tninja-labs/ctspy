@@ -251,6 +251,41 @@ def test_malformed_data_tiles_are_refused() -> None:
         tiles.parse_data_tile(bytes(undefined))
 
 
+def entry_bundle(entries: list[bytes]) -> bytes:
+    """Bytes of a tlog-tiles entry bundle (INVENTED), built with ``struct`` from "Log entries"."""
+    return b"".join(struct.pack(">H", len(e)) + e for e in entries)
+
+
+def test_an_entry_bundle_is_uint16_length_prefixed_entries() -> None:
+    entries = [b"entry %d" % i for i in range(5)] + [b"", bytes(0xFFFF)]
+    data = entry_bundle(entries)
+    assert tiles.parse_entry_bundle(data) == tuple(entries)
+    two = entry_bundle(entries[:2])
+    boundary = len(entry_bundle(entries[:1]))
+    for cut in range(1, len(two)):
+        if cut == boundary:
+            continue
+        with pytest.raises(TranscriptError):
+            tiles.parse_entry_bundle(two[:cut])  # every truncation inside an entry or its prefix
+    # a cut between entries is a well-formed shorter bundle: only the count against the width catches it
+    assert tiles.parse_entry_bundle(two[:boundary]) == (entries[0],)
+    with pytest.raises(TranscriptError):
+        tiles.parse_entry_bundle(data + b"\x00")  # a trailing byte is a cut length prefix
+    with pytest.raises(TranscriptError):
+        tiles.parse_entry_bundle(data + b"\x00\x05abc")  # a trailing entry shorter than its prefix
+    with pytest.raises(TranscriptError, match="at least one"):
+        tiles.parse_entry_bundle(b"")
+
+
+def test_data_tiles_and_entry_bundles_refuse_each_others_bytes() -> None:
+    data_tile = b"".join(tile_leaf(n) for n in range(3))
+    bundle = entry_bundle([b"entry %d" % i for i in range(3)])
+    with pytest.raises(TranscriptError):
+        tiles.parse_entry_bundle(data_tile)
+    with pytest.raises(TranscriptError):
+        tiles.parse_data_tile(bundle)
+
+
 def test_leaf_index_extension_rules() -> None:
     assert tiles.leaf_index_of(b"") is None
     assert tiles.leaf_index_of(leaf_index_extension(2**40 - 1)) == 2**40 - 1
@@ -334,6 +369,71 @@ def test_fetch_tile_checks_data_tiles_by_entry_count() -> None:
         run(tiles.fetch_tile(log, 0, 256, get=Transport({}), level=6))
     with pytest.raises(ValueError, match="prefix"):
         TiledLog([])
+
+
+def test_tiled_log_binds_level_range_and_entry_directory_to_its_spec() -> None:
+    """TiledLog.spec: static-ct-api (default) is levels 0-5 and ``data``; tlog-tiles is 0-63 and ``entries``."""
+    static = TiledLog(["https://a.example"])
+    assert (static.spec, static.max_level, static.entry_kind) == ("static-ct-api", 5, "data")
+    tlog = TiledLog(["https://a.example"], spec="tlog-tiles")
+    assert (tlog.spec, tlog.max_level, tlog.entry_kind) == ("tlog-tiles", 63, "entries")
+    assert TiledLog(["https://a.example"], spec="tlog-tiles", max_level=10).max_level == 10
+    for bad in (
+        lambda: TiledLog(["https://a.example"], max_level=63),  # static-ct-api stops at 5
+        lambda: TiledLog(["https://a.example"], max_level=6),
+        lambda: TiledLog(["https://a.example"], spec="tlog-tiles", max_level=64),
+        lambda: TiledLog(["https://a.example"], max_level=-1),
+        lambda: TiledLog(["https://a.example"], spec="rfc6962"),  # type: ignore[arg-type]
+    ):
+        with pytest.raises(ValueError, match=r"."):
+            bad()
+    # the other document's directory is refused before any request is made
+    for log, foreign in ((static, "entries"), (tlog, "data")):
+        transport = Transport({})
+        with pytest.raises(ValueError, match="serves its entries as"):
+            run(tiles.fetch_tile(log, 0, 3, get=transport, kind=foreign))  # type: ignore[arg-type]
+        assert transport.asked == []
+    # levels 6 to 63 exist only in tlog-tiles
+    for level in (6, 63):
+        refused = Transport({})
+        with pytest.raises(ValueError, match="level"):
+            run(tiles.fetch_tile(static, 0, 1, get=refused, level=level))
+        assert refused.asked == []
+        hashes = sha(b"top")
+        url = f"https://a.example/tile/{level}/000.p/1"
+        assert (
+            run(tiles.fetch_tile(tlog, 0, 1, get=Transport({url: hashes}), level=level)) == hashes
+        )
+    with pytest.raises(ValueError, match="level"):
+        run(tiles.fetch_tile(tlog, 0, 1, get=Transport({}), level=64))
+
+
+def test_fetch_tile_checks_entry_bundles_with_the_bundle_parser() -> None:
+    """A tlog-tiles ``entries`` tile is parsed as an entry bundle; a data-tile body is refused for it."""
+    log = TiledLog(["https://a.example", "https://b.example"], spec="tlog-tiles")
+    bundle = entry_bundle([b"entry %d" % i for i in range(3)])
+    data_tile = b"".join(tile_leaf(n) for n in range(3))
+    path = "tile/entries/007.p/3"
+    transport = Transport({f"https://a.example/{path}": bundle})
+    assert run(tiles.fetch_tile(log, 7, 3, get=transport, kind="entries")) == bundle
+    assert transport.asked == [f"https://a.example/{path}"]
+    # a data tile served under entries is not believed; the next prefix's bundle is
+    mixed = Transport({f"https://a.example/{path}": data_tile, f"https://b.example/{path}": bundle})
+    assert run(tiles.fetch_tile(log, 7, 3, get=mixed, kind="entries")) == bundle
+    assert len(mixed.asked) == 2
+    # full tiles (no fallback, so the parse failure is what is raised): a bundle of the wrong count is
+    # refused, and so is a data tile on every prefix
+    full = "tile/entries/007"
+    for body in (entry_bundle([b"a"] * 255), data_tile):
+        served = {f"https://{h}.example/{full}": body for h in "ab"}
+        with pytest.raises(TranscriptError):
+            run(tiles.fetch_tile(log, 7, 256, get=Transport(served), kind="entries"))
+    assert len(tiles.parse_entry_bundle(entry_bundle([b"a"] * 256))) == 256
+    # and the reverse: a static-ct-api data tile request refuses a bundle body
+    static = TiledLog(["https://a.example"])
+    served = {"https://a.example/tile/data/007": entry_bundle([b"a"] * 256)}
+    with pytest.raises(TranscriptError):
+        run(tiles.fetch_tile(static, 7, 256, get=Transport(served), kind="data"))
 
 
 # ---- the checkpoint root from the tiles --------------------------------------------------------

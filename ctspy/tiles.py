@@ -4,7 +4,8 @@ C2SP's ``tlog-tiles`` (the layout) and ``static-ct-api`` (what a Certificate Tra
 both read at commit ``09f3e519fe79bcbdccadcf821182e3b488a14d71`` from the editor's copies, files pinned by
 sha256 (``951b7c96...`` and ``e7173ca6...``). Neither is an RFC; RFC 9162 specifies no tiles (its outline
 has no tile section), and RFC 6962 only supplies the hashing, which both specifications adopt: "all Merkle
-tree cryptographic operations are as specified by RFC 6962" with SHA-256.
+tree cryptographic operations are as specified by RFC 6962" with SHA-256 (``c2sp:tlog-tiles@09f3e51§APIs``,
+``c2sp:static-ct-api@09f3e51§Monitoring APIs``).
 
 Nothing here touches the network. Paths and widths are computed, bytes are parsed and checked, and
 :func:`fetch_tile` gets its bytes from a ``get`` callable the caller supplies, so the policy of the
@@ -13,13 +14,17 @@ partial one is gone) is testable without a socket. What is *not* done here is ve
 a checkpoint; :func:`verify_data_tile` ties a data tile to its level-0 hash tile, and
 :func:`subtree_hash` computes the hash a tile contributes to the level above.
 
-The layout, as the two documents state it:
+The layout, as the two documents state it (``c2sp:tlog-tiles@09f3e51§Merkle Tree``,
+``c2sp:static-ct-api@09f3e51§Merkle Tree``, and the "Log entries" section of each):
 
 * ``<prefix>/tile/<L>/<N>[.p/<W>]`` holds ``W`` (1..255, partial) or 256 consecutive Merkle Tree Hashes of
   32 bytes. ``L`` is 0 to 63 in tlog-tiles and 0 to 5 in static-ct-api. ``N`` is a path of 3-digit elements,
-  all but the last prefixed ``x``.
-* ``<prefix>/tile/data/<N>[.p/<W>]`` (tlog-tiles calls the directory ``entries``) holds the entries whose hashes
-  the level-0 tile at the same ``N`` and ``W`` holds. In static-ct-api each is a ``TileLeaf``.
+  all but the last prefixed ``x``. The bytes of a hash tile are the same in both documents.
+* The entries whose hashes the level-0 tile at the same ``N`` and ``W`` holds are where the two differ. A
+  static-ct-api log serves *data tiles* at ``<prefix>/tile/data/<N>[.p/<W>]``, each a sequence of
+  ``TileLeaf`` structures; a tlog-tiles log serves *entry bundles* at ``<prefix>/tile/entries/<N>[.p/<W>]``,
+  each a sequence of uint16 length-prefixed entries. :class:`TiledLog` records which document a log follows,
+  and :func:`fetch_tile` refuses the other one's directory.
 """
 
 from __future__ import annotations
@@ -46,6 +51,7 @@ __all__ = [
     "format_index",
     "leaf_index_of",
     "parse_data_tile",
+    "parse_entry_bundle",
     "parse_hash_tile",
     "parse_index",
     "parse_tile_path",
@@ -57,12 +63,20 @@ __all__ = [
     "verify_data_tile",
 ]
 
-FULL_WIDTH = 256  # tlog-tiles, "Merkle Tree": full tiles are exactly 256 hashes wide
+FULL_WIDTH = 256  # c2sp:tlog-tiles@09f3e51§Merkle Tree: full tiles are exactly 256 hashes wide
 HASH_SIZE = 32  # SHA-256
-MAX_LEVEL_TLOG_TILES = 63  # tlog-tiles: "a decimal ASCII integer between 0 and 63"
-MAX_LEVEL_STATIC_CT = 5  # static-ct-api: "between 0 and 5"
+MAX_LEVEL_TLOG_TILES = 63  # c2sp:tlog-tiles@09f3e51§Merkle Tree: "between 0 and 63"
+MAX_LEVEL_STATIC_CT = 5  # c2sp:static-ct-api@09f3e51§Merkle Tree: "between 0 and 5"
 
 Kind = Literal["hash", "data", "entries"]
+Spec = Literal["static-ct-api", "tlog-tiles"]
+
+# Per document: the highest tile level it allows, and the directory (and format) of its level-0 entries.
+_MAX_LEVEL: dict[str, int] = {
+    "static-ct-api": MAX_LEVEL_STATIC_CT,
+    "tlog-tiles": MAX_LEVEL_TLOG_TILES,
+}
+_ENTRY_KIND: dict[str, Kind] = {"static-ct-api": "data", "tlog-tiles": "entries"}
 
 
 class TileNotFoundError(CtspyError):
@@ -70,22 +84,53 @@ class TileNotFoundError(CtspyError):
 
 
 class TiledLog:
-    """The parameters of a tiled log that fetching needs: its URL prefixes.
+    """The parameters of a tiled log that fetching needs: its URL prefixes and which document it follows.
 
     ``prefixes`` are the log's alternate serving URLs, each without a trailing slash ("The resources at
-    each URL prefix MUST serve the same content"). ``max_level`` is 5 for a static-ct-api log and 63 for any
-    other tlog-tiles log. The checkpoint origin and keys are the checkpoint module's business.
+    each URL prefix MUST serve the same content", ``c2sp:tlog-tiles@09f3e51§APIs``).
+
+    ``spec`` is the document the log implements, and it decides the two things the documents disagree on:
+
+    * ``"static-ct-api"`` (the default): tile levels 0 to 5 (``c2sp:static-ct-api@09f3e51§Merkle Tree``),
+      entries in *data tiles* under ``tile/data`` (``c2sp:static-ct-api@09f3e51§Log entries``).
+    * ``"tlog-tiles"``: tile levels 0 to 63 (``c2sp:tlog-tiles@09f3e51§Merkle Tree``), entries in *entry
+      bundles* under ``tile/entries`` (``c2sp:tlog-tiles@09f3e51§Log entries``).
+
+    ``max_level`` defaults to the document's maximum and may be lowered, never raised past it: a
+    static-ct-api log with ``max_level=63`` is refused (``ValueError``) rather than read as a tlog-tiles log,
+    because the level range and the entry format change together. :attr:`entry_kind` is the one non-hash
+    ``kind`` :func:`fetch_tile` accepts for the log. The checkpoint origin and keys are the checkpoint
+    module's business.
     """
 
-    __slots__ = ("max_level", "prefixes")
+    __slots__ = ("max_level", "prefixes", "spec")
 
-    def __init__(self, prefixes: Sequence[str], *, max_level: int = MAX_LEVEL_STATIC_CT) -> None:
+    def __init__(
+        self,
+        prefixes: Sequence[str],
+        *,
+        max_level: int | None = None,
+        spec: Spec = "static-ct-api",
+    ) -> None:
         if not prefixes:
             raise ValueError("a tiled log has at least one URL prefix")
-        if not 0 <= max_level <= MAX_LEVEL_TLOG_TILES:
-            raise ValueError(f"max_level {max_level} is outside 0..{MAX_LEVEL_TLOG_TILES}")
+        if spec not in _MAX_LEVEL:
+            raise ValueError(f"spec {spec!r} is neither 'static-ct-api' nor 'tlog-tiles'")
+        ceiling = _MAX_LEVEL[spec]
+        if max_level is None:
+            max_level = ceiling
+        if not 0 <= max_level <= ceiling:
+            raise ValueError(
+                f"max_level {max_level} is outside 0..{ceiling}, the levels {spec} allows"
+            )
         self.prefixes = tuple(prefix.rstrip("/") for prefix in prefixes)
         self.max_level = max_level
+        self.spec: Spec = spec
+
+    @property
+    def entry_kind(self) -> Kind:
+        """``"data"`` for a static-ct-api log, ``"entries"`` for a tlog-tiles log."""
+        return _ENTRY_KIND[self.spec]
 
 
 # ---- paths ---------------------------------------------------------------------------------------
@@ -194,7 +239,7 @@ def parse_tile_path(path: str, *, max_level: int = MAX_LEVEL_STATIC_CT) -> TileR
 
 
 def tile_width(tree_size: int, level: int, index: int) -> int:
-    """The width the tile ``(level, index)`` has in a tree of ``tree_size`` leaves (tlog-tiles, Partial Tiles).
+    """The width the tile ``(level, index)`` has in a tree of ``tree_size`` leaves (``c2sp:tlog-tiles@09f3e51§Partial Tiles``).
 
     A tile whose entries all lie inside the tree is full; the one tile at the edge has
     ``floor(size / 256**level) mod 256`` hashes; a tile beyond the edge does not exist (``ValueError``),
@@ -258,7 +303,7 @@ TileSource = Callable[[int, int, int], bytes]
 
 
 def root_from_tiles(tree_size: int, get_tile: TileSource) -> bytes:
-    """Rebuild the root hash of a tree of ``tree_size`` leaves from its edge tiles (tlog-tiles, "Merkle Tree").
+    """Rebuild the root hash of a tree of ``tree_size`` leaves from its edge tiles (``c2sp:tlog-tiles@09f3e51§Merkle Tree``).
 
     ``get_tile(level, index, width)`` returns the bytes of that hash tile; it is the caller's (a cache, or
     :func:`fetch_tile` run by the caller's loop), and what it returns is checked here for length. Compare the
@@ -272,6 +317,10 @@ def root_from_tiles(tree_size: int, get_tile: TileSource) -> bytes:
     of 256 leaves is therefore a partial tile of width 1 at level 1, as the specification's example says.
 
     The full tiles are not needed for the root. :func:`check_full_tiles` checks them against the level above.
+
+    No level bound is applied: hash tiles have the same bytes in both documents, the levels read are the ones
+    ``tree_size`` implies, and a level the log's document does not allow is refused where it is turned into a
+    path (:func:`tile_path` through :func:`fetch_tile`).
     """
     if tree_size < 0:
         raise ValueError("a tree has no negative size")
@@ -304,6 +353,10 @@ def check_full_tiles(tree_size: int, get_tile: TileSource) -> int:
     ``(l + 1, n // 256)``, full or partial. A mismatch raises :class:`VerificationError`. Together with
     :func:`root_from_tiles` matching a verified checkpoint this ties the whole tile set to the root, which the
     edge tiles alone do not do for the interior.
+
+    The walk is bounded by ``tree_size`` (:func:`tiles_for_tree` stops at the first level the tree does not
+    reach), not by a document's level range; as in :func:`root_from_tiles`, the range is enforced where a
+    path is built.
     """
     checked = 0
     for ref in tiles_for_tree(tree_size, max_level=MAX_LEVEL_TLOG_TILES):
@@ -380,7 +433,7 @@ class TileLeaf:
 
 
 def parse_data_tile(data: bytes) -> tuple[TileLeaf, ...]:
-    """Every ``TileLeaf`` of a data tile (static-ct-api, "Log entries"), strictly.
+    """Every ``TileLeaf`` of a data tile (``c2sp:static-ct-api@09f3e51§Log entries``), strictly.
 
     A tile is a bare sequence of leaves with no count and no padding, so the parse runs to the last byte; a
     truncated leaf, an undefined ``entry_type``, an empty certificate, a chain that is not whole
@@ -406,6 +459,26 @@ def parse_data_tile(data: bytes) -> tuple[TileLeaf, ...]:
         chain = tuple(chain_bytes[i : i + HASH_SIZE] for i in range(0, len(chain_bytes), HASH_SIZE))
         leaves.append(TileLeaf(entry, raw_entry, pre_certificate, chain))
     return tuple(leaves)
+
+
+def parse_entry_bundle(data: bytes) -> tuple[bytes, ...]:
+    """Every entry of a tlog-tiles entry bundle (``c2sp:tlog-tiles@09f3e51§Log entries``), strictly.
+
+    "Entry bundles are sequences of big-endian uint16 length-prefixed log entries": each entry is a two-byte
+    length then that many bytes, with no count, no padding and no trailer, so the parse runs to the last
+    byte. A length prefix cut short, an entry shorter than its prefix says, and therefore any trailing bytes
+    raise :class:`~ctspy.transcript.TranscriptError`. An empty bundle is refused ("Empty tiles MUST NOT be
+    served", ``c2sp:tlog-tiles@09f3e51§Partial Tiles``). A zero-length entry is accepted: the encoding admits
+    length 0 and the text does not forbid it. The entries are returned as opaque bytes, because tlog-tiles
+    leaves their content to the application; each hashes as an RFC 6962 sec. 2.1 leaf.
+    """
+    if not data:
+        raise TranscriptError("an entry bundle has at least one entry")
+    reader = Reader(data, what="entry bundle")
+    entries: list[bytes] = []
+    while reader.remaining():
+        entries.append(reader.opaque(length_bytes=2, minimum=0, maximum=0xFFFF))
+    return tuple(entries)
 
 
 def verify_data_tile(data: bytes, level0_hashes: bytes) -> tuple[TileLeaf, ...]:
@@ -443,20 +516,31 @@ async def fetch_tile(
     level: int = 0,
     kind: Kind = "hash",
 ) -> bytes:
-    """Fetch tile ``index`` of ``level`` through ``get`` and return its checked bytes (C2SP tlog-tiles, not RFC 9162).
+    """Fetch tile ``index`` of ``level`` through ``get`` and return its checked bytes (C2SP tiles, not RFC 9162).
+
+    ``kind`` is ``"hash"`` or the log's :attr:`TiledLog.entry_kind`: ``"data"`` for a static-ct-api log,
+    ``"entries"`` for a tlog-tiles log. The other one, and a ``level`` past the log's ``max_level``, raise
+    ``ValueError`` before ``get`` is called, since the two documents put different formats under the two
+    directories.
 
     ``get(url)`` is the caller's transport: it returns the body, raises :class:`TileNotFoundError` when the
-    resource is absent, and must not follow redirects ("MUST NOT serve redirect responses"). The URL prefixes
-    are tried in order, which is the specified recovery ("If fetching a resource fails, clients SHOULD try
-    fetching the corresponding resource on another URL prefix"); balancing between them is the transport's.
-    A partial tile (``width`` under 256) that no prefix serves is looked for as the full tile, which tlog-tiles
-    allows a log to have replaced it with; the caller tells which it got by the length. A hash tile must be
-    ``32 * width`` bytes and a data tile must parse to ``width`` entries, or the answer is rejected and the next
-    prefix tried. When every prefix fails, the last failure is raised.
+    resource is absent, and must not follow redirects ("MUST NOT serve redirect responses",
+    ``c2sp:tlog-tiles@09f3e51§APIs``). The URL prefixes are tried in order, which is the specified recovery
+    ("If fetching a resource fails, clients SHOULD try fetching the corresponding resource on another URL
+    prefix"); balancing between them is the transport's. A partial tile (``width`` under 256) that no prefix
+    serves is looked for as the full tile, which ``c2sp:tlog-tiles@09f3e51§Partial Tiles`` allows a log to
+    have replaced it with; the caller tells which it got by the length. A hash tile must be ``32 * width``
+    bytes, and a data tile (:func:`parse_data_tile`) or an entry bundle (:func:`parse_entry_bundle`) must parse
+    to ``width`` entries, or the answer is rejected and the next prefix tried. When every prefix fails, the
+    last failure is raised.
 
     Only call this for a partial tile when a verified checkpoint requires it: "Clients MUST NOT fetch
     arbitrary partial tiles without verifying a checkpoint with a size that requires their existence".
     """
+    if kind not in ("hash", log.entry_kind):
+        raise ValueError(
+            f"a {log.spec} log serves its entries as {log.entry_kind!r} tiles, not {kind!r}"
+        )
     wanted = [width] if width == FULL_WIDTH else [width, FULL_WIDTH]
     failure: Exception = TileNotFoundError("no URL prefix served the tile")
     for attempt in wanted:
@@ -479,6 +563,11 @@ async def fetch_tile(
 def _check(body: bytes, width: int, kind: Kind) -> None:
     if kind == "hash":
         parse_hash_tile(body, width)
+        return
+    if kind == "entries":
+        count = len(parse_entry_bundle(body))
+        if count != width:
+            raise TranscriptError(f"an entry bundle of width {width} holds {count} entries")
         return
     count = len(parse_data_tile(body))
     if count != width:
