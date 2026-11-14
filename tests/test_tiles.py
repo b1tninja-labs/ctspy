@@ -13,6 +13,7 @@ import asyncio
 import gzip
 import hashlib
 import struct
+import zlib
 
 import pytest
 
@@ -709,3 +710,122 @@ def test_parallel_fallback_requests_the_full_tile_without_waiting_for_the_partia
     sequential = Gate({url + ".p/100": partial})
     assert run(tiles.fetch_tile(log, 5, 100, get=sequential)) == partial
     assert sequential.asked == [url + ".p/100"]
+
+
+# ---- mutation-testing additions: boundaries the tests above left unpinned ----------------------
+# Every body below is INVENTED (no real tile is checked in), as above.
+
+
+def test_tile_width_at_the_exact_edges_of_the_tree() -> None:
+    # a tree of exactly 256 leaves: level 0 tile 0 is full, there is no level 0 tile 1, and level 1
+    # has one partial tile of width 1
+    assert tiles.tile_width(256, 0, 0) == 256
+    assert tiles.tile_width(256, 1, 0) == 1
+    with pytest.raises(ValueError, match="does not exist"):
+        tiles.tile_width(256, 0, 1)
+    # the tile at the edge of a tree that ends on a tile boundary would be empty: "Empty tiles MUST NOT
+    # be served", so it does not exist, however the edge index is reached
+    with pytest.raises(ValueError, match="does not exist"):
+        tiles.tile_width(512, 0, 2)
+    with pytest.raises(ValueError, match="does not exist"):
+        tiles.tile_width(65_536, 1, 1)
+    assert tiles.tile_width(65_536, 1, 0) == 256
+    assert tiles.tile_width(65_536, 2, 0) == 1
+
+
+def test_a_leaf_index_extension_is_exactly_five_bytes_and_a_precertificate_is_not_empty() -> None:
+    for size in (4, 6):
+        body = bytes(size)
+        with pytest.raises(TranscriptError, match="40-bit"):
+            tiles.leaf_index_of(b"\x00" + struct.pack(">H", size) + body)
+    good = tile_leaf(3, precert=True, chain=0)
+    pre = b"precert-" + bytes([0x30, 0x03, 0x02, 0x01, 3])
+    tail = struct.pack(">I", len(pre))[1:] + pre + b"\x00\x00"
+    assert good.endswith(tail)
+    assert tiles.parse_data_tile(good)[0].pre_certificate == pre
+    empty = good[: -len(tail)] + b"\x00\x00\x00" + b"\x00\x00"
+    with pytest.raises(TranscriptError):
+        tiles.parse_data_tile(empty)
+
+
+def test_each_position_of_a_data_tile_and_a_bundle_is_checked_and_both_counts_are_refused() -> None:
+    parts = [tile_leaf(n, chain=1) for n in range(4)]
+    data = b"".join(parts)
+    leaves = tiles.parse_data_tile(data)
+    hash_tile = b"".join(leaf.leaf_hash() for leaf in leaves)
+    bundle, bundle_hashes, _ = bundle_and_hashes(4)
+    for position in range(4):
+        bad = (
+            hash_tile[: 32 * position] + bytes(32) + hash_tile[32 * position + 32 :]
+        )  # only this position disagrees
+        with pytest.raises(VerificationError, match=f"entry {position} "):
+            tiles.verify_data_tile(data, bad)
+        bad = bundle_hashes[: 32 * position] + bytes(32) + bundle_hashes[32 * position + 32 :]
+        with pytest.raises(VerificationError, match=f"entry {position} "):
+            tiles.verify_entry_bundle(bundle, bad)
+    # the first of two disagreements is the one named
+    two = bytes(32) * 2
+    with pytest.raises(VerificationError, match="entry 1 "):
+        tiles.verify_data_tile(data, hash_tile[:32] + two + hash_tile[96:])
+    # a hash tile with more hashes than the data tile has entries is refused too (the other direction
+    # is in the data-tile test above)
+    with pytest.raises(VerificationError, match="4 entries, the hash tile 5"):
+        tiles.verify_data_tile(data, hash_tile + bytes(32))
+    with pytest.raises(VerificationError, match="4 entries, the hash tile 3"):
+        tiles.verify_data_tile(data, hash_tile[:-32])
+
+
+def test_gzip_means_a_gzip_wrapper_and_not_a_zlib_one() -> None:
+    raw = b"x" * 1000
+    assert tiles.decode_body(gz(raw), "gzip") == raw
+    with pytest.raises(tiles.ContentEncodingError):
+        tiles.decode_body(zlib.compress(raw), "gzip")  # that is "deflate", which is not supported
+    with pytest.raises(tiles.ContentEncodingError):
+        tiles.decode_body(zlib.compress(raw), "x-gzip")
+
+
+def test_fetch_tile_refuses_a_body_with_too_few_data_entries_and_too_many_bundle_entries() -> None:
+    log = TiledLog(["https://a.example"])
+    three = b"".join(tile_leaf(n) for n in range(3))
+    short = Transport({"https://a.example/tile/data/007.p/5": three})
+    with pytest.raises(TileNotFoundError):  # refused, then no full tile
+        run(tiles.fetch_tile(log, 7, 5, get=short, kind="data"))
+    assert short.asked == ["https://a.example/tile/data/007.p/5", "https://a.example/tile/data/007"]
+    tlog = TiledLog(["https://a.example"], spec="tlog-tiles")
+    four = entry_bundle([b"entry %d" % i for i in range(4)])
+    long = Transport({"https://a.example/tile/entries/007.p/3": four})
+    with pytest.raises(TileNotFoundError):
+        run(tiles.fetch_tile(tlog, 7, 3, get=long, kind="entries"))
+    assert long.asked == [
+        "https://a.example/tile/entries/007.p/3",
+        "https://a.example/tile/entries/007",
+    ]
+
+
+def test_the_error_raised_after_a_parallel_fallback_is_the_full_tiles() -> None:
+    log = TiledLog(["https://a.example"])
+    # the partial is absent (a 404) and the full tile answers a wrong-sized body: the last failure,
+    # the full tile's, is raised, as the sequential path does
+    gate = Gate({"https://a.example/tile/0/005": bytes(100)})
+    with pytest.raises(TranscriptError):
+        run(tiles.fetch_tile(log, 5, 100, get=gate, parallel_fallback=True))
+    seq = Gate({"https://a.example/tile/0/005": bytes(100)})
+    with pytest.raises(TranscriptError):
+        run(tiles.fetch_tile(log, 5, 100, get=seq))
+
+
+def test_a_tiled_log_may_stop_at_level_0_and_balancing_rotates_whole_lists() -> None:
+    flat = TiledLog(["https://a.example"], max_level=0)
+    assert flat.max_level == 0
+    assert tiles.tile_path(0, 3, max_level=flat.max_level) == "tile/0/003"
+    with pytest.raises(ValueError, match="level"):
+        run(tiles.fetch_tile(flat, 0, 1, get=Transport({}), level=1))
+    names = ("https://a.example", "https://b.example", "https://c.example")
+    balanced = TiledLog(names, balance=True)
+    orders = [balanced.order_prefixes() for _ in range(4)]
+    assert orders == [
+        names,
+        (names[1], names[2], names[0]),
+        (names[2], names[0], names[1]),
+        names,
+    ]

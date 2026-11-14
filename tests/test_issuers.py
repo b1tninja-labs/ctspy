@@ -154,3 +154,21 @@ def test_chain_of_empty_and_failure() -> None:
     assert run(issuers.chain_of(LOG, leaf_with(), get=Transport({}))) == ()
     with pytest.raises(TileNotFoundError):
         run(issuers.chain_of(LOG, leaf_with(sha(A)), get=Transport({})))
+
+
+def test_a_fingerprint_of_more_than_32_raw_bytes_is_refused() -> None:
+    get = Transport({})
+    for bad in (b"\x00" * 33, b"\x00" * 64):
+        with pytest.raises(ValueError, match="fingerprint"):
+            issuers.issuer_path(bad)
+        with pytest.raises(ValueError, match="fingerprint"):
+            run(issuers.fetch_issuer(LOG, bad, get=get))
+    assert get.asked == []
+
+
+def test_fetch_issuer_recovers_from_a_malformed_answer_on_the_first_prefix() -> None:
+    # not a DER certificate at all (a structure failure, not a hash failure), then the real one
+    for junk in (b"<html>moved</html>", A + b"\x00"):
+        get = Transport({url(0, sha(A)): junk, url(1, sha(A)): A})
+        assert run(issuers.fetch_issuer(LOG, sha(A), get=get)) == A
+        assert get.asked == [url(0, sha(A)), url(1, sha(A))]
