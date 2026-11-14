@@ -232,3 +232,15 @@ def test_a_chain_element_that_is_a_precertificate_is_refused() -> None:
     raw = len(stored.certificate).to_bytes(3, "big") + stored.certificate
     with pytest.raises(entry.TranscriptError, match="3686"):
         entry.parse_extra_data(leaf, raw + vector([*stored.chain, poisoned]))
+
+
+def test_the_issuer_and_subject_names_are_the_certificates_own_octets() -> None:
+    """A certificate's issuer octets equal its issuer's subject octets, and the walk returns one DER SEQUENCE."""
+    for case in json.loads((FIXTURES / "live-sct-signatures.json").read_text("utf-8"))["cases"]:
+        leaf = base64.b64decode(case["certificate"])
+        issuer = base64.b64decode(case["issuer_certificate"])
+        name = certscan.issuer_name(leaf)
+        assert name == certscan.subject_name(issuer)
+        assert name[0] == 0x30
+        assert name in leaf
+        assert certscan.subject_name(leaf) != name

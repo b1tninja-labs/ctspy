@@ -189,19 +189,27 @@ def verify_embedded(
 ) -> tuple[EmbeddedResult, ...]:
     """Check every SCT embedded in `chain[0]` against the logs in `log_keys`, as served in a TLS handshake.
 
-    `chain` is the certificates a server sent, DER, leaf first: `chain[1]` is taken to be the leaf's issuer.
-    `log_keys` maps a log id to its pinned key. For each SCT the signed entry is rebuilt from the chain as
-    RFC 6962 section 3.2 paragraph 9 allows: a `PreCert` whose `tbs_certificate` is the final certificate's
-    TBS with the SCT extension deleted (`certscan.tbs_without_sct`, a walk of the DER and not a search for
-    the OID) and whose `issuer_key_hash` is SHA-256 over `chain[1]`'s exact `SubjectPublicKeyInfo`
-    (`certscan.subject_public_key_info`). That reconstruction is what the log signed even when the
-    precertificate came from a Precertificate Signing Certificate, because the paragraph says the issuer and
-    Authority Key Identifier were rewritten to the final issuer's.
+    `chain` is the certificates a server sent, DER, the leaf first. The rest are not assumed to be in order:
+    RFC 9846 section 4.5.1 paragraph 7 says each following certificate only "SHOULD directly certify the one
+    immediately preceding it", and paragraph 8 that implementations "SHOULD be prepared to handle potentially
+    extraneous certificates and arbitrary orderings" with the end-entity certificate first. `log_keys` maps a
+    log id to its pinned key. For each SCT the signed entry is rebuilt from the chain as RFC 6962 section 3.2
+    paragraph 9 allows: a `PreCert` whose `tbs_certificate` is the final certificate's TBS with the SCT
+    extension deleted (`certscan.tbs_without_sct`, a walk of the DER and not a search for the OID) and whose
+    `issuer_key_hash` is SHA-256 over an issuer's exact `SubjectPublicKeyInfo`
+    (`certscan.subject_public_key_info`). Every other certificate of the chain is tried as that issuer, because
+    the log's signature covers the hash and so identifies the one it saw. That reconstruction is what the log
+    signed even when the precertificate came from a Precertificate Signing Certificate, because the paragraph
+    says the issuer and Authority Key Identifier were rewritten to the final issuer's.
 
     Returns one `EmbeddedResult` per SCT in list order, and an empty tuple when the certificate has no SCT
     extension ("no SCTs" and "could not read the certificate" differ: the latter raises `CertScanError`).
-    A log that is not pinned is `verified=None`, never `False`; a pinned log whose signature does not verify
-    over the rebuilt entry is `False`, with the reason `sct.verify` gave.
+    A log that is not pinned is `verified=None`, never `False`. A signature that verifies under some certificate
+    of the chain is `True`. When none does, the answer depends on whether the chain contains the leaf's issuer
+    by name (a certificate whose subject octets equal the leaf's issuer octets, `certscan.issuer_name`): if so
+    the named issuer is not what the log signed over and the result is `False`, with the reason `sct.verify`
+    gave; if no certificate is so named (an omitted issuer, which paragraph 7 allows for a trust anchor, or an
+    unrelated chain) nothing refutes the SCT and the result is `None`, never `False`.
     """
     if not chain:
         raise VerificationError("an empty chain has no certificate to read SCTs from")
@@ -210,11 +218,17 @@ def verify_embedded(
     if payload is None:
         return ()
     scts = parse_list(payload)
-    issuer = chain[1] if len(chain) > 1 else None
+    others = chain[1:]
     tbs = certscan.tbs_without_sct(leaf)
-    issuer_key_hash = (
-        hashlib.sha256(certscan.subject_public_key_info(issuer)).digest() if issuer else None
-    )
+    candidates = [
+        hashlib.sha256(certscan.subject_public_key_info(other)).digest() for other in others
+    ]
+    wanted_issuer = certscan.issuer_name(leaf)
+    named = [
+        hashlib.sha256(certscan.subject_public_key_info(other)).digest()
+        for other in others
+        if certscan.subject_name(other) == wanted_issuer
+    ]
     results: list[EmbeddedResult] = []
     for item in scts:
         key = log_keys.get(item.log_id)
@@ -222,19 +236,37 @@ def verify_embedded(
             results.append(EmbeddedResult(item, None, f"log {item.log_id.hex()} is not pinned"))
         elif (item.hash_algorithm, item.signature_algorithm) != (_V1_HASH_SHA256, _V1_SIG_ECDSA):
             results.append(EmbeddedResult(item, None, "the SCT declares an unsupported algorithm"))
-        elif issuer_key_hash is None:
+        elif not candidates:
             results.append(EmbeddedResult(item, None, "the chain carries no issuer certificate"))
         else:
-            entry = TimestampedEntry(
-                timestamp=item.timestamp,
-                entry=PrecertEntry(issuer_key_hash, tbs),
-                extensions=item.extensions,
-            )
-            leaf_entry = MerkleTreeLeaf.parse(b"\x00\x00" + entry.transcript())
-            try:
-                verify(item, leaf_entry, key)
-            except VerificationError as exc:
-                results.append(EmbeddedResult(item, False, str(exc)))
-            else:
+            last_failure = ""
+            verified = False
+            for issuer_key_hash in dict.fromkeys(candidates):
+                entry = TimestampedEntry(
+                    timestamp=item.timestamp,
+                    entry=PrecertEntry(issuer_key_hash, tbs),
+                    extensions=item.extensions,
+                )
+                leaf_entry = MerkleTreeLeaf.parse(b"\x00\x00" + entry.transcript())
+                try:
+                    verify(item, leaf_entry, key)
+                except VerificationError as exc:
+                    if issuer_key_hash in named:
+                        last_failure = str(exc)
+                    continue
+                verified = True
+                break
+            if verified:
                 results.append(EmbeddedResult(item, True, "signature verifies"))
+            elif named:
+                results.append(EmbeddedResult(item, False, last_failure))
+            else:
+                results.append(
+                    EmbeddedResult(
+                        item,
+                        None,
+                        "no certificate in the chain is named as the leaf's issuer, and none of its keys is the "
+                        "one the log signed over",
+                    )
+                )
     return tuple(results)

@@ -39,8 +39,10 @@ __all__ = [
     "embedded_sct_list",
     "extended_key_usage",
     "is_precertificate",
+    "issuer_name",
     "precert_tbs",
     "split_certificate",
+    "subject_name",
     "subject_public_key_info",
     "tbs_without_extension",
     "tbs_without_sct",
@@ -160,8 +162,21 @@ def _parse_extension(data: bytes, start: int, end: int) -> CertExtension:
     return CertExtension(oid, critical, data[parts[-1][2] : parts[-1][3]], (start, content_end))
 
 
-def _walk(der: bytes) -> tuple[int, int, int, int, list[CertExtension], tuple[int, int]]:
-    """(tbs_start, tbs_end, ext_field_start, ext_field_end, extensions, spki_span); the `[3]` field is empty if absent."""
+def _walk(
+    der: bytes,
+) -> tuple[
+    int,
+    int,
+    int,
+    int,
+    list[CertExtension],
+    tuple[int, int],
+    tuple[tuple[int, int], tuple[int, int]],
+]:
+    """(tbs_start, tbs_end, ext_field_start, ext_field_end, extensions, spki_span, (issuer_span, subject_span)).
+
+    The `[3]` field is empty if absent. A span is the element's first octet to its last, tag and length included.
+    """
     tag, body_start, body_end = _tlv(der, 0, len(der))
     if tag != _SEQUENCE:
         raise CertScanError("a certificate is a SEQUENCE")
@@ -177,11 +192,14 @@ def _walk(der: bytes) -> tuple[int, int, int, int, list[CertExtension], tuple[in
     # serial, signature, issuer, validity, subject, subjectPublicKeyInfo
     shape = [_INTEGER, _SEQUENCE, _SEQUENCE, _SEQUENCE, _SEQUENCE, _SEQUENCE]
     spki_span = (0, 0)
-    for want in shape:
+    name_spans: list[tuple[int, int]] = []
+    for position, want in enumerate(shape):
         if index >= len(fields) or fields[index][0] != want:
             raise CertScanError("the TBSCertificate fields are not in the RFC 5280 order")
         # The last field of the shape is the SubjectPublicKeyInfo: element start to content end.
         spki_span = (fields[index][1], fields[index][3])
+        if position in (2, 4):  # issuer, subject
+            name_spans.append(spki_span)
         index += 1
     for optional in (_ISSUER_UID, _SUBJECT_UID):
         if index < len(fields) and fields[index][0] == optional:
@@ -201,12 +219,20 @@ def _walk(der: bytes) -> tuple[int, int, int, int, list[CertExtension], tuple[in
             raise CertScanError("an extensions field with no extensions")
     if index != len(fields):
         raise CertScanError("fields after the extensions, or a second extensions field")
-    return body_start, tbs_end, field[0], field[1], extensions, spki_span
+    return (
+        body_start,
+        tbs_end,
+        field[0],
+        field[1],
+        extensions,
+        spki_span,
+        (name_spans[0], name_spans[1]),
+    )
 
 
 def split_certificate(der: bytes) -> tuple[bytes, tuple[CertExtension, ...]]:
     """The exact TBSCertificate octets and its extensions, in the order the certificate lists them."""
-    tbs_start, tbs_end, _, _, extensions, _ = _walk(der)
+    tbs_start, tbs_end, _, _, extensions, _, _ = _walk(der)
     return der[tbs_start:tbs_end], tuple(extensions)
 
 
@@ -219,6 +245,23 @@ def subject_public_key_info(der: bytes) -> bytes:
     """
     spki_span = _walk(der)[5]
     return der[spki_span[0] : spki_span[1]]
+
+
+def issuer_name(der: bytes) -> bytes:
+    """The exact DER `Name` of the certificate's issuer, tag and length included (RFC 5280 section 4.1.2.4).
+
+    The octets are the certificate's own. Two names that are equal as octets are equal as names; two that differ
+    in octets may still be equal under RFC 5280 section 7.1's comparison, which this does not do. Raises
+    `CertScanError` for a certificate the walk cannot place.
+    """
+    span = _walk(der)[6][0]
+    return der[span[0] : span[1]]
+
+
+def subject_name(der: bytes) -> bytes:
+    """The exact DER `Name` of the certificate's subject, tag and length included (RFC 5280 section 4.1.2.6)."""
+    span = _walk(der)[6][1]
+    return der[span[0] : span[1]]
 
 
 def _only(extensions: tuple[CertExtension, ...], oid: str) -> CertExtension | None:
@@ -280,7 +323,7 @@ def tbs_without_extension(der: bytes, oid: str) -> bytes:
     back unchanged. Removing the only extension is refused: RFC 5280 does not allow an empty extensions
     field, and which encoding a log would have hashed then is not something to guess.
     """
-    tbs_start, tbs_end, field_start, field_end, extensions, _ = _walk(der)
+    tbs_start, tbs_end, field_start, field_end, extensions, _, _ = _walk(der)
     target = _only(tuple(extensions), oid)
     if target is None:
         return der[tbs_start:tbs_end]

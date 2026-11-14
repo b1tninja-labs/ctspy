@@ -56,12 +56,53 @@ def test_an_unpinned_log_is_unknown_and_never_false() -> None:
 
 
 @pytest.mark.parametrize("case", CASES[:3], ids=case_id)
-def test_the_wrong_issuer_refutes_a_pinned_signature(case: dict) -> None:
-    """The leaf offered as its own issuer changes `issuer_key_hash`, so the signature stops verifying."""
+def test_a_certificate_that_is_not_the_issuer_leaves_the_sct_undecided(case: dict) -> None:
+    """The leaf offered as its own issuer is not named as the leaf's issuer, and no key of the chain is the one
+    the log signed over. Nothing refutes the SCT, so the answer is None, never False (it used to be False,
+    which called a chain with an omitted or reordered issuer a forgery)."""
     key = key_of(case)
     leaf = chain_of(case)[0]
-    wrong = sct.verify_embedded([leaf, leaf], {key.log_id: key})
-    assert [item.verified for item in wrong if item.sct.log_id == key.log_id] == [False]
+    assert certscan.subject_name(leaf) != certscan.issuer_name(leaf)
+    result = sct.verify_embedded([leaf, leaf], {key.log_id: key})
+    assert [item.verified for item in result if item.sct.log_id == key.log_id] == [None]
+    assert any("named as the leaf's issuer" in item.reason for item in result)
+
+
+@pytest.mark.parametrize("case", CASES[:3], ids=case_id)
+def test_a_misordered_or_padded_chain_still_verifies(case: dict) -> None:
+    """RFC 9846 section 4.5.1 paragraph 7: each following certificate only SHOULD certify the one before it, and
+    paragraph 8: be prepared for extraneous certificates and arbitrary orderings, the end-entity first."""
+    key = key_of(case)
+    leaf, issuer = chain_of(case)
+    stranger = chain_of(CASES[3] if case is not CASES[3] else CASES[4])[1]
+    assert stranger != issuer
+    for chain in (
+        [leaf, stranger, issuer],
+        [leaf, stranger, issuer, stranger],
+        [leaf, issuer, stranger],
+    ):
+        mine = [
+            item
+            for item in sct.verify_embedded(chain, {key.log_id: key})
+            if item.sct.log_id == key.log_id
+        ]
+        assert [item.verified for item in mine] == [True], chain.index(issuer)
+
+
+@pytest.mark.parametrize("case", CASES[:3], ids=case_id)
+def test_an_omitted_issuer_cannot_refute_and_a_named_issuer_that_fails_does(case: dict) -> None:
+    key = key_of(case)
+    leaf, issuer = chain_of(case)
+    stranger = chain_of(CASES[3] if case is not CASES[3] else CASES[4])[1]
+    assert certscan.subject_name(issuer) == certscan.issuer_name(leaf)
+    omitted = sct.verify_embedded([leaf, stranger], {key.log_id: key})
+    assert [item.verified for item in omitted if item.sct.log_id == key.log_id] == [None]
+    # Change a byte of the leaf's public key: its TBS is no longer what the log signed, the issuer that the leaf
+    # names is present, and so the SCT is refuted.
+    spki = certscan.subject_public_key_info(leaf)
+    altered = leaf.replace(spki, spki[:-1] + bytes([spki[-1] ^ 1]), 1)
+    refuted = sct.verify_embedded([altered, issuer], {key.log_id: key})
+    assert [item.verified for item in refuted if item.sct.log_id == key.log_id] == [False]
 
 
 def test_a_chain_without_an_issuer_cannot_decide() -> None:
