@@ -253,3 +253,230 @@ def test_a_stored_cursor_that_does_not_describe_a_tree_is_refused() -> None:
             monitor.Cursor.from_json(json.dumps(broken))
     with pytest.raises(monitor.MonitorError):
         monitor.Cursor.from_json("not json")
+
+
+# SYNTHETIC from here: malformed answers and cursors invented for the refusals the cases above do not reach.
+
+
+def overriding(log: Log, **bodies: bytes) -> monitor.Getter:
+    """A transport that serves `log` except where `bodies` fixes the answer for an endpoint (`get_entries=`)."""
+
+    async def get(url: str) -> bytes:
+        path = urlsplit(url).path
+        for name, body in bodies.items():
+            if path.endswith("/" + name.replace("_", "-")):
+                return body
+        return await log.get(url)
+
+    return get
+
+
+def seven_log(cap: int = 7) -> Log:
+    return Log(signed_head(7, merkle.tree_hash(SEVEN)), SEVEN, {}, cap=cap)
+
+
+class ExtraLog(Log):
+    """Serves each entry's `extra_data` as `b"extra-" + leaf_input`, which the monitor must pass through."""
+
+    async def get(self, url: str) -> bytes:
+        body = await super().get(url)
+        if "get-entries" not in url:
+            return body
+        answer = json.loads(body)
+        for item in answer["entries"]:
+            leaf = base64.b64decode(item["leaf_input"])
+            item["extra_data"] = base64.b64encode(b"extra-" + leaf).decode()
+        return json.dumps(answer).encode()
+
+
+async def test_extra_data_reaches_the_sink_beside_its_own_leaf() -> None:
+    log = ExtraLog(signed_head(7, merkle.tree_hash(SEVEN)), SEVEN, {}, cap=3)
+    sink = Collect()
+    await monitor.watch(ORIGIN, monitor.Cursor(), sink, get=log.get, log_key=SYNTHETIC_KEY)
+    assert [entry.leaf_input for entry in sink.entries] == SEVEN
+    assert [entry.extra_data for entry in sink.entries] == [b"extra-" + leaf for leaf in SEVEN]
+
+
+async def test_a_trailing_slash_on_the_log_url_does_not_double_the_separator() -> None:
+    log = seven_log()
+    await monitor.watch(
+        ORIGIN + "/", monitor.Cursor(), Collect(), get=log.get, log_key=SYNTHETIC_KEY
+    )
+    assert log.asked
+    assert not any("//ct/v1" in url for url in log.asked)
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        (b"not json", "not JSON"),
+        (b"[]", "not a JSON object"),
+        (b"{}", "no entries array"),
+        (b'{"entries": 5}', "no entries array"),
+        (b'{"entries": {"leaf_input": "", "extra_data": ""}}', "no entries array"),
+        (b'{"entries": [1]}', "not an object"),
+        (b'{"entries": [{"extra_data": ""}]}', "leaf_input is not a base64 string"),
+        (b'{"entries": [{"leaf_input": 5, "extra_data": ""}]}', "leaf_input is not a base64"),
+        (b'{"entries": [{"leaf_input": "AAAA"}]}', "extra_data is not a base64 string"),
+        (b'{"entries": [{"leaf_input": "AA!AA", "extra_data": ""}]}', "not valid base64"),
+        (b'{"entries": [{"leaf_input": "AAAA", "extra_data": "AA!AA"}]}', "not valid base64"),
+    ],
+    ids=[
+        "not-json",
+        "not-an-object",
+        "no-entries",
+        "entries-is-a-number",
+        "entries-is-an-object",
+        "entry-is-a-number",
+        "no-leaf-input",
+        "leaf-input-is-a-number",
+        "no-extra-data",
+        "junk-in-leaf-input",
+        "junk-in-extra-data",
+    ],
+)
+async def test_a_malformed_get_entries_answer_is_a_monitor_error(body: bytes, match: str) -> None:
+    sink = Collect()
+    get = overriding(seven_log(), get_entries=body)
+    with pytest.raises(monitor.MonitorError, match=match):
+        await monitor.watch(ORIGIN, monitor.Cursor(), sink, get=get, log_key=SYNTHETIC_KEY)
+    assert sink.entries == []
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [(b"not json", "not JSON"), (b"[]", "not a JSON object"), (b"{}", "malformed")],
+    ids=["not-json", "not-an-object", "no-fields"],
+)
+async def test_a_malformed_get_sth_answer_is_a_monitor_error(body: bytes, match: str) -> None:
+    get = overriding(seven_log(), get_sth=body)
+    with pytest.raises(monitor.MonitorError, match=match):
+        await monitor.watch(ORIGIN, monitor.Cursor(), Collect(), get=get, log_key=SYNTHETIC_KEY)
+
+
+@pytest.mark.parametrize(
+    ("body", "match"),
+    [
+        (b"[]", "not a JSON object"),
+        (b"{}", "no consistency array"),
+        (b'{"consistency": "AAAA"}', "no consistency array"),
+        (b'{"consistency": {"a": "AAAA"}}', "no consistency array"),
+        (b'{"consistency": [5]}', "consistency node is not a base64 string"),
+        (b'{"consistency": ["AA!AA"]}', "not valid base64"),
+    ],
+    ids=[
+        "not-an-object",
+        "no-array",
+        "array-is-a-string",
+        "array-is-an-object",
+        "node-is-a-number",
+        "junk-in-a-node",
+    ],
+)
+async def test_a_malformed_consistency_answer_is_a_monitor_error(body: bytes, match: str) -> None:
+    sink = Collect()
+    get = overriding(seven_log(), get_sth_consistency=body)
+    with pytest.raises(monitor.MonitorError, match=match):
+        await monitor.watch(
+            ORIGIN, monitor.Cursor(), sink, get=get, log_key=SYNTHETIC_KEY, max_entries=3
+        )
+    assert sink.entries == []
+
+
+async def test_a_log_that_returns_one_entry_more_than_asked_is_refused() -> None:
+    """Asked for two (`page=2`), the log serves three: one too many is as wrong as seven."""
+    log = seven_log()
+
+    async def get(url: str) -> bytes:
+        if "get-entries" not in url:
+            return await log.get(url)
+        served = [
+            {"leaf_input": base64.b64encode(leaf).decode(), "extra_data": ""} for leaf in SEVEN[:3]
+        ]
+        return json.dumps({"entries": served}).encode()
+
+    with pytest.raises(monitor.MonitorError, match="3 entries for 2 asked"):
+        await monitor.watch(
+            ORIGIN, monitor.Cursor(), Collect(), get=get, log_key=SYNTHETIC_KEY, page=2
+        )
+
+
+async def test_a_page_or_a_cap_that_asks_for_no_entries_is_refused_before_any_request() -> None:
+    log = seven_log()
+    with pytest.raises(ValueError, match="max_entries"):
+        await monitor.watch(
+            ORIGIN, monitor.Cursor(), Collect(), get=log.get, log_key=SYNTHETIC_KEY, max_entries=0
+        )
+    with pytest.raises(ValueError, match="page"):
+        await monitor.watch(
+            ORIGIN, monitor.Cursor(), Collect(), get=log.get, log_key=SYNTHETIC_KEY, page=0
+        )
+    assert log.asked == []
+
+
+def test_a_cursor_that_is_not_a_tree_is_refused_when_built() -> None:
+    node = bytes(32)
+    with pytest.raises(monitor.MonitorError, match="not negative"):
+        monitor.Cursor(
+            -1, (node,)
+        )  # (-1).bit_count() is 1, so the node count alone would not catch it
+    with pytest.raises(monitor.MonitorError, match="frontier nodes"):
+        monitor.Cursor(1, (node, node))
+    with pytest.raises(monitor.MonitorError, match="frontier nodes"):
+        monitor.Cursor(3, (node,))
+    for wrong in (bytes(31), bytes(33), b""):
+        with pytest.raises(monitor.MonitorError, match="32-byte"):
+            monitor.Cursor(1, (wrong,))
+
+
+def _stored() -> dict[str, object]:
+    return json.loads(monitor.Cursor().extended(LEAVES[:1]).to_json())
+
+
+def _with_junk(text: str) -> str:
+    """The same base64 with a character outside the alphabet inserted: a lenient decoder drops it silently."""
+    return text[:4] + "!" + text[4:]
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {**_stored(), "frontier": [_with_junk(_stored()["frontier"][0])]},  # type: ignore[index]
+        {**_stored(), "root_hash": _with_junk(_stored()["root_hash"])},  # type: ignore[arg-type]
+        {**_stored(), "tree_size": True},
+        {**_stored(), "tree_size": 1.0},
+        {**_stored(), "tree_size": "1"},
+        {**_stored(), "tree_size": None},
+        {**_stored(), "frontier": 5},
+        {**_stored(), "frontier": [5]},
+        {**_stored(), "root_hash": 5},
+        {key: value for key, value in _stored().items() if key != "tree_size"},
+        {key: value for key, value in _stored().items() if key != "root_hash"},
+    ],
+    ids=[
+        "junk-in-a-node",
+        "junk-in-the-root",
+        "size-is-true",
+        "size-is-a-float",
+        "size-is-a-string",
+        "size-is-null",
+        "frontier-is-a-number",
+        "node-is-a-number",
+        "root-is-a-number",
+        "no-size",
+        "no-root",
+    ],
+)
+def test_a_stored_cursor_with_a_field_of_the_wrong_kind_is_refused(
+    stored: dict[str, object],
+) -> None:
+    """Each value is one a lenient loader would take for the real cursor of one leaf (`True` is 1)."""
+    assert monitor.Cursor.from_json(json.dumps(_stored())).tree_size == 1
+    with pytest.raises(monitor.MonitorError):
+        monitor.Cursor.from_json(json.dumps(stored))
+
+
+@pytest.mark.parametrize("text", ["[]", "null", "5", '"cursor"'])
+def test_a_stored_cursor_that_is_not_an_object_is_refused(text: str) -> None:
+    with pytest.raises(monitor.MonitorError, match="not a stored cursor"):
+        monitor.Cursor.from_json(text)

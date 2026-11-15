@@ -29,7 +29,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from ctspy import certscan, client, sct
 from ctspy.ecdsa import EcdsaKey
-from ctspy.entry import MerkleTreeLeaf, TimestampedEntry, X509Entry
+from ctspy.entry import MerkleTreeLeaf, PrecertEntry, TimestampedEntry, X509Entry
 from ctspy.errors import VerificationError
 
 FIXTURE = json.loads(
@@ -192,19 +192,21 @@ def _certificate(
 
 
 def _signed_sct(
-    log_key: ec.EllipticCurvePrivateKey, leaf_entry: X509Entry
+    log_key: ec.EllipticCurvePrivateKey,
+    leaf_entry: X509Entry | PrecertEntry,
+    extensions: bytes = b"",
 ) -> sct.SignedCertificateTimestamp:
     spki = log_key.public_key().public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    stamped = TimestampedEntry(timestamp=1_762_000_000_000, entry=leaf_entry, extensions=b"")
+    stamped = TimestampedEntry(timestamp=1_762_000_000_000, entry=leaf_entry, extensions=extensions)
     leaf = MerkleTreeLeaf.parse(b"\x00\x00" + stamped.transcript())
     signature = log_key.sign(leaf.sct_transcript(), ec.ECDSA(hashes.SHA256()))
     return sct.SignedCertificateTimestamp(
         version=0,
         log_id=hashlib.sha256(spki).digest(),
         timestamp=stamped.timestamp,
-        extensions=b"",
+        extensions=extensions,
         signature=signature,
     )
 
@@ -359,3 +361,158 @@ def test_an_extended_key_usage_that_is_not_a_sequence_of_oids_is_refused() -> No
     broken = good.replace(value, bytes.fromhex("300a02082b06010505070301"), 1)
     with pytest.raises(certscan.CertScanError):
         certscan.extended_key_usage(broken)
+
+
+# SYNTHETIC from here: response bodies and chains invented for the decisions the cases above do not reach.
+
+OK_ID = base64.b64encode(bytes(32)).decode()
+# digitally-signed: hash 4 (sha256), signature 3 (ecdsa), a one-byte signature. Not a valid ECDSA signature,
+# which does not matter where no key is offered.
+OK_SIGNATURE = "BAMAAQA="
+
+
+def _answer(**override: object) -> bytes:
+    answer: dict[str, object] = {
+        "sct_version": 0,
+        "id": OK_ID,
+        "timestamp": 1,
+        "extensions": "",
+        "signature": OK_SIGNATURE,
+    }
+    answer.update(override)
+    return json.dumps(answer).encode()
+
+
+async def _submit(body: bytes) -> client.Submission:
+    ca = ec.generate_private_key(ec.SECP256R1())
+    certificate = _certificate("leaf.example", ec.generate_private_key(ec.SECP256R1()), ca)
+    return await client.add_chain(LOG, [certificate], post=Log(body).post)
+
+
+async def test_the_edges_of_a_valid_response_are_accepted() -> None:
+    """A uint64 timestamp of 2**64-1 and a 65535-byte extensions vector are the largest section 3.2 allows."""
+    top = await _submit(_answer(timestamp=(1 << 64) - 1))
+    assert top.sct is not None
+    assert top.sct.timestamp == (1 << 64) - 1
+    wide = bytes(range(256)) * 255 + bytes(255)
+    assert len(wide) == 65535
+    full = await _submit(_answer(extensions=base64.b64encode(wide).decode()))
+    assert full.sct is not None
+    assert full.sct.extensions == wide
+
+
+def _shifted(id_length: int) -> bytes:
+    """A body whose fields, once concatenated, parse as an SCT only because the log ID is not 32 bytes.
+
+    The SCT is rebuilt by joining the fields, so a log ID of 31 or 33 bytes moves every later field by one
+    byte; these two bodies are arranged so that the shifted bytes still read as a well-formed SCT. Only the
+    explicit length check on the log ID refuses them.
+    """
+    if id_length == 33:
+        # Read as: id(32) | timestamp | extensions<0> | hash 5, signature 3, signature<2> = aa bb.
+        return _answer(
+            id=base64.b64encode(bytes(33)).decode(),
+            timestamp=0,
+            extensions=base64.b64encode(bytes.fromhex("0300" + "02aabb")).decode(),
+            signature="",
+        )
+    # Read as: id(32) | timestamp | extensions<0> | hash 4, signature 3, signature<1> = aa.
+    return _answer(
+        id=base64.b64encode(bytes(31)).decode(),
+        extensions="",
+        signature=base64.b64encode(bytes.fromhex("0004030001aa")).decode(),
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _answer(id=OK_ID[:4] + "!" + OK_ID[4:]),
+        _answer(id=5),
+        _answer(timestamp=-1),
+        _answer(timestamp=1 << 64),
+        _answer(timestamp=1.5),
+        _answer(timestamp="1"),
+        _answer(sct_version=-1),
+        _answer(sct_version=1 << 64),
+        _answer(sct_version=1.5),
+        _answer(sct_version="0"),
+        _answer(sct_version=True),
+        json.dumps(["sct_version", "id", "timestamp", "extensions", "signature"]).encode(),
+        _shifted(33),
+        _shifted(31),
+    ],
+    ids=[
+        "junk-inside-base64",
+        "id-not-a-string",
+        "negative-timestamp",
+        "timestamp-past-uint64",
+        "fractional-timestamp",
+        "string-timestamp",
+        "negative-version",
+        "version-past-uint64",
+        "fractional-version",
+        "string-version",
+        "boolean-version",
+        "array-naming-the-keys",
+        "log-id-33-bytes",
+        "log-id-31-bytes",
+    ],
+)
+async def test_a_response_field_that_is_not_what_section_4_1_says_is_refused(body: bytes) -> None:
+    """Each body is accepted by exactly one relaxed reading of the response; the strict reader refuses all."""
+    with pytest.raises(client.SubmissionError):
+        await _submit(body)
+
+
+async def test_a_precertificate_submitted_alone_has_no_issuer_to_hash() -> None:
+    """With a key but no `chain[1]` the leaf cannot be rebuilt: the answer says so, it does not index past the end."""
+    ca = ec.generate_private_key(ec.SECP256R1())
+    precert = _certificate("leaf.example", ec.generate_private_key(ec.SECP256R1()), ca, poison=True)
+    log_private = ec.generate_private_key(ec.SECP256R1())
+    log = Log(response_for(_signed_sct(log_private, X509Entry(precert))))
+
+    result = await client.add_chain(LOG, [precert], post=log.post, log_key=_ecdsa_key(log_private))
+
+    assert result.endpoint == client.ADD_PRE_CHAIN
+    assert result.sct is not None
+    assert result.verified is None
+    assert "without its issuer" in result.reason
+
+
+async def test_a_precertificate_signed_for_an_issuer_without_extended_key_usage_verifies() -> None:
+    """SYNTHETIC: chain[1] has no Extended Key Usage extension at all (`extended_key_usage` answers None)."""
+    ca = ec.generate_private_key(ec.SECP256R1())
+    issuer = _certificate("ca.example", ca, ca)
+    precert = _certificate("leaf.example", ec.generate_private_key(ec.SECP256R1()), ca, poison=True)
+    assert certscan.extended_key_usage(issuer) is None
+    entry = PrecertEntry(
+        hashlib.sha256(certscan.subject_public_key_info(issuer)).digest(),
+        certscan.precert_tbs(precert),
+    )
+    log_private = ec.generate_private_key(ec.SECP256R1())
+    log = Log(response_for(_signed_sct(log_private, entry)))
+
+    result = await client.add_chain(
+        LOG, [precert, issuer], post=log.post, log_key=_ecdsa_key(log_private)
+    )
+
+    assert result.verified is True, result.reason
+    assert result.endpoint == client.ADD_PRE_CHAIN
+
+
+async def test_the_sct_extensions_the_log_returned_are_part_of_what_it_signed() -> None:
+    """SYNTHETIC: the log signed over its own non-empty extensions; the rebuilt leaf must carry them."""
+    ca = ec.generate_private_key(ec.SECP256R1())
+    certificate = _certificate("leaf.example", ec.generate_private_key(ec.SECP256R1()), ca)
+    log_private = ec.generate_private_key(ec.SECP256R1())
+    item = _signed_sct(log_private, X509Entry(certificate), extensions=b"INVENTED-extension")
+    log = Log(response_for(item))
+
+    result = await client.add_chain(
+        LOG, [certificate], post=log.post, log_key=_ecdsa_key(log_private)
+    )
+
+    assert result.verified is True, result.reason
+    assert result.sct is not None
+    assert result.sct.extensions == b"INVENTED-extension"
