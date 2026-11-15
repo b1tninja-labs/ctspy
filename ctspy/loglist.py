@@ -30,6 +30,8 @@ import base64
 import binascii
 import hashlib
 
+from .errors import CtspyError
+
 __all__ = [
     "LogListFormatError",
     "fingerprint",
@@ -45,7 +47,7 @@ _PEM_LABEL = "PUBLIC KEY"
 _RSA_ENCRYPTION_OID = bytes.fromhex("2a864886f70d010101")
 
 
-class LogListFormatError(ValueError):
+class LogListFormatError(CtspyError, ValueError):
     """The bytes are not a shape this module can read. Never a signature failure."""
 
 

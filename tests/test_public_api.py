@@ -100,3 +100,24 @@ def test_every_error_this_package_raises_is_a_ctspyerror() -> None:
     for error in structural:
         assert issubclass(error, ValueError), error
     assert not issubclass(errors.VerificationError, ValueError)
+
+
+def test_every_exception_class_defined_in_this_package_is_a_ctspyerror() -> None:
+    """The list above names three by hand, which is how `LogListFormatError` (a bare `ValueError`) went unnoticed
+    until a fuzz run threw malformed log-list keys at it. This one finds the classes instead of naming them: every
+    exception class defined in any `ctspy` module must derive from `CtspyError`, so one `except CtspyError` is
+    enough for whatever the package rejects, and a new error type cannot forget it."""
+    import inspect
+    import pkgutil
+
+    from ctspy import errors
+
+    found = []
+    for info in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+        module = importlib.import_module(info.name)
+        for name, member in inspect.getmembers(module, inspect.isclass):
+            if issubclass(member, BaseException) and member.__module__ == info.name:
+                found.append((info.name, name, member))
+    assert len(found) >= 10, "the walk found suspiciously few exception classes"
+    bad = [f"{mod}.{name}" for mod, name, cls in found if not issubclass(cls, errors.CtspyError)]
+    assert not bad, "not CtspyError subclasses: " + ", ".join(bad)

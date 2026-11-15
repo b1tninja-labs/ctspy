@@ -69,6 +69,10 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ### Changed
 
+- `loglist.LogListFormatError` is now a `CtspyError` as well as a `ValueError`, so one `except CtspyError` catches
+  what the log-list reader rejects, as `errors.py` always said it would; code that catches `ValueError` is unaffected.
+  Found by fuzzing every parser entry point (about 96,000 inputs, none hung, no other class escaped), and
+  `test_every_exception_class_defined_in_this_package_is_a_ctspyerror` now finds the classes instead of naming them.
 - `sct.verify_embedded` no longer takes `chain[1]` as the leaf's issuer, because RFC 9846 section 4.5.1 says a
   following certificate only SHOULD certify the one before it and that extraneous certificates and arbitrary
   orderings are to be tolerated; a misordered chain used to read as a forged SCT. Every other certificate of the
