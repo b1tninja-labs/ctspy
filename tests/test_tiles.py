@@ -814,6 +814,45 @@ def test_the_error_raised_after_a_parallel_fallback_is_the_full_tiles() -> None:
         run(tiles.fetch_tile(log, 5, 100, get=seq))
 
 
+class Faulty:
+    """A ``get`` that fails with a transport fault (not a 404) for chosen URLs, and serves the others."""
+
+    def __init__(self, served: dict[str, bytes], broken: set[str]) -> None:
+        self.served = served
+        self.broken = broken
+
+    async def __call__(self, url: str) -> bytes:
+        await asyncio.sleep(0)
+        if url in self.broken:
+            raise ConnectionResetError(url)
+        if url not in self.served:
+            raise TileNotFoundError(url)
+        return self.served[url]
+
+
+@pytest.mark.parametrize("parallel", [False, True], ids=["sequential", "parallel"])
+def test_a_transport_fault_is_raised_the_same_way_on_both_fallback_paths(parallel: bool) -> None:
+    """A fault that is neither a 404 nor a malformed tile (a reset connection, a bug in the caller's `get`) is
+    not a tile that is absent. The sequential path raises it when the partial request hits it; the parallel one
+    used to swallow it whenever the full tile answered, returning a tile the caller never asked to prefer.
+    INVENTED tile bytes."""
+    log = TiledLog(["https://a.example"])
+    url = "https://a.example/tile/0/005"
+    full, partial = bytes(8192), bytes(32 * 100)
+    # the partial request faults and the full tile is served: the fault is the answer, not the full tile
+    get = Faulty({url: full}, {url + ".p/100"})
+    with pytest.raises(ConnectionResetError):
+        run(tiles.fetch_tile(log, 5, 100, get=get, parallel_fallback=parallel))
+    # the partial is absent (a 404) and the full request faults: that fault is raised too
+    get = Faulty({}, {url})
+    with pytest.raises(ConnectionResetError):
+        run(tiles.fetch_tile(log, 5, 100, get=get, parallel_fallback=parallel))
+    # the partial is served: nothing else matters, and in the parallel path a fault on the extra full-tile
+    # request cannot fail a fetch that has its answer (the sequential path never asks for it)
+    get = Faulty({url + ".p/100": partial}, {url})
+    assert run(tiles.fetch_tile(log, 5, 100, get=get, parallel_fallback=parallel)) == partial
+
+
 def test_a_tiled_log_may_stop_at_level_0_and_balancing_rotates_whole_lists() -> None:
     flat = TiledLog(["https://a.example"], max_level=0)
     assert flat.max_level == 0

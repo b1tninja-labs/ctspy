@@ -646,8 +646,9 @@ async def fetch_tile(
     ``parallel_fallback`` (default off) the full tile is requested at the same time as the partial one,
     through ``asyncio.gather``, rather than after the partial fails ("SHOULD fetch the full tile in
     parallel as a fallback", ``c2sp:static-ct-api@09f3e51§Partial Tiles``; tlog-tiles says MAY); the partial
-    tile is preferred when both arrive, and the cost is one full-tile download wasted when the partial was
-    there. A hash tile must be ``32 * width`` bytes, and a data tile (:func:`parse_data_tile`) or an entry
+    tile is preferred when both arrive, a fault that is neither a 404 nor a malformed tile on the partial
+    request is raised as the sequential path would (not hidden by the full tile), and the cost is one full-tile
+    download wasted when the partial was there. A hash tile must be ``32 * width`` bytes, and a data tile (:func:`parse_data_tile`) or an entry
     bundle (:func:`parse_entry_bundle`) must parse to ``width`` entries, or the answer is rejected and the
     next prefix tried. When every prefix fails, the last failure is raised.
 
@@ -666,13 +667,18 @@ async def fetch_tile(
             *(_try(order, path, w, kind, get) for path, w in zip(paths, wanted, strict=True)),
             return_exceptions=True,
         )
-        for outcome in outcomes:
-            if isinstance(outcome, bytes):
-                return outcome
-        last = outcomes[-1]
-        if isinstance(last, BaseException):
-            raise last
-        raise TileNotFoundError("no URL prefix served the tile")  # not reached
+        # The sequential path asks for the full tile only after the partial failed as an absent or malformed tile,
+        # and raises anything else at once. The same rules here: the partial wins when it arrived; a fault that
+        # is neither a 404 nor a malformed tile is raised, not hidden by the full tile; otherwise the full tile's
+        # outcome decides, and a fault on the extra request cannot fail a fetch that already has its answer.
+        partial_outcome, full_outcome = outcomes
+        if isinstance(partial_outcome, bytes):
+            return partial_outcome
+        if not isinstance(partial_outcome, (TileNotFoundError, TranscriptError)):
+            raise partial_outcome
+        if isinstance(full_outcome, bytes):
+            return full_outcome
+        raise full_outcome
     failure: Exception = TileNotFoundError("no URL prefix served the tile")
     for path, attempt in zip(paths, wanted, strict=True):
         try:
