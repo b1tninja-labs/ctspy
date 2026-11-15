@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import struct
 from collections.abc import Sequence
 
@@ -297,3 +298,234 @@ def test_a_cursor_must_describe_a_tree() -> None:
     with pytest.raises(tilewatch.TilewatchError):
         TileCursor.from_json("{}")
     assert hashlib.sha256(b"").digest() == TileCursor().root_hash
+
+
+# -- tests added after mutation testing: each pins a decision no earlier test depended on ---------------
+
+
+def stored(count: int) -> tuple[monitor.Cursor, tuple[bytes, ...]]:
+    """A frontier over `count` INVENTED entries and their level-0 hashes."""
+    leaves = [b"stored %d" % n for n in range(count)]
+    return monitor.Cursor().extended(leaves), tuple(merkle.leaf_hash(leaf) for leaf in leaves)
+
+
+async def test_defer_partial_below_zero_is_refused() -> None:
+    log, tiled, verifiers = make("tlog-tiles", 10)
+    for bad in (-1, -5):
+        with pytest.raises(ValueError, match="defer_partial"):
+            await step(log, tiled, verifiers, TileCursor(), Collect(), defer_partial=bad)
+    assert log.asked == []  # refused before anything is fetched
+
+
+async def test_a_log_that_shrinks_by_one_entry_is_refused() -> None:
+    log, tiled, verifiers = make("tlog-tiles", 300)
+    sink = Collect()
+    first = await step(log, tiled, verifiers, TileCursor(), sink)
+    log.checkpoint_text = log.checkpoint(299)
+    with pytest.raises(VerificationError, match="after this monitor verified 300"):
+        await step(log, tiled, verifiers, first.cursor, sink)
+    assert len(sink.batches) == 1
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_only_the_tiles_from_the_cursor_to_the_head_are_fetched(spec: str) -> None:
+    """The level-0 tiles are read from the cursor's tile on: a tile wholly behind it is not fetched again."""
+    log, tiled, verifiers = make(spec, 300)
+    sink = Collect()
+    first = await step(log, tiled, verifiers, TileCursor(), sink)
+    log.grow(700)
+    log.asked.clear()
+    second = await step(log, tiled, verifiers, first.cursor, sink)
+    assert second.delivered == 400
+    behind = [
+        url for url in log.asked if url.endswith(("/tile/0/000", "/data/000", "/entries/000"))
+    ]
+    assert behind == [], log.asked
+    assert "https://log.invented.example/tile/0/001" in log.asked
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+@pytest.mark.parametrize("defer", [0, 3])
+async def test_a_tree_that_ends_on_a_tile_boundary_has_no_partial_tile(
+    spec: str, defer: int
+) -> None:
+    """512 entries are two full tiles: no third tile is asked for, and nothing is withheld, deferral or not."""
+    log, tiled, verifiers = make(spec, 256)
+    sink = Collect()
+    first = await step(log, tiled, verifiers, TileCursor(), sink, defer_partial=defer)
+    assert (first.delivered, first.withheld) == (256, 0)
+    log.grow(512)
+    log.asked.clear()
+    second = await step(log, tiled, verifiers, first.cursor, sink, defer_partial=defer)
+    assert (second.delivered, second.withheld) == (256, 0)
+    assert second.cursor.deferred_tile is None
+    assert [entry.index for entry in sink.entries] == list(range(512))
+    assert not [url for url in log.asked if "/002" in url], log.asked
+
+
+async def test_the_sink_is_not_called_with_nothing_to_deliver() -> None:
+    log, tiled, verifiers = make("tlog-tiles", 300)
+    sink = Collect()
+    first = await step(log, tiled, verifiers, TileCursor(), sink, defer_partial=2)
+    assert (first.delivered, first.withheld) == (256, 44)
+    again = await step(log, tiled, verifiers, first.cursor, sink, defer_partial=2)
+    assert (again.delivered, again.withheld) == (0, 44)  # withheld again, nothing to hand over
+    last = await step(log, tiled, verifiers, again.cursor, sink, defer_partial=2)
+    assert last.delivered == 44  # the third pass hands over the tile it held back
+    quiet = await step(log, tiled, verifiers, last.cursor, sink)
+    assert quiet.delivered == 0
+    assert [len(batch) for batch in sink.batches] == [256, 44]
+
+
+async def test_no_entry_reaches_the_sink_when_a_later_tile_of_the_pass_fails() -> None:
+    """The first tile is sound and the second forged: the sink still receives nothing, since it is called once, last."""
+    log, tiled, verifiers = make("tlog-tiles", 600)
+    log.wire[300] = struct.pack(">H", 4) + b"evil"
+    sink = Collect()
+    with pytest.raises(VerificationError, match="entry 300 "):
+        await step(log, tiled, verifiers, TileCursor(), sink)
+    assert sink.batches == []
+
+
+async def test_a_cursor_whose_pending_hashes_are_not_the_logs_is_refused() -> None:
+    """The frontier alone does not cover `pending`: the level-0 tile must still hold what the cursor proved."""
+    log, tiled, verifiers = make("tlog-tiles", 300)
+    sink = Collect()
+    first = await step(log, tiled, verifiers, TileCursor(), sink)
+    log.grow(700)
+    pending = first.cursor.pending
+    bad = TileCursor(first.cursor.tree, first.cursor.delivered, (bytes(32), *pending[1:]))
+    with pytest.raises(VerificationError, match="no longer holds"):
+        await step(log, tiled, verifiers, bad, sink)
+    assert len(sink.batches) == 1
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_a_log_that_replaced_its_partial_tiles_by_full_ones_is_followed(spec: str) -> None:
+    """The checkpoint is of 300 but the log has grown and no longer serves `.p` tiles: the full ones are cut to 300."""
+    log, tiled, verifiers = make(spec, 300)
+    log.checkpoint_text = log.checkpoint(300)
+    log.grow(700)
+
+    async def get(url: str) -> bytes:
+        if "001.p/" in url:
+            raise TileNotFoundError(url)
+        return await log.get(url)
+
+    sink = Collect()
+    result = await tilewatch.watch_tiles(
+        tiled, TileCursor(), sink, get=get, verifiers=verifiers, origin=ORIGIN
+    )
+    assert (result.delivered, result.withheld) == (300, 0)
+    assert result.cursor.tree_size == 300
+    assert result.cursor.root_hash == log.root(300)
+    assert [entry.index for entry in sink.entries] == list(range(300))
+    assert [entry.leaf_input for entry in sink.entries] == log.leaf_inputs[:300]
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_the_next_url_prefix_serves_what_the_first_does_not(spec: str) -> None:
+    log, _, verifiers = make(spec, 300)
+    tiled = TiledLog(
+        ["https://dead.invented.example", "https://log.invented.example"],
+        spec=spec,  # type: ignore[arg-type]
+    )
+    asked: list[str] = []
+
+    async def get(url: str) -> bytes:
+        asked.append(url)
+        if url.startswith("https://dead.invented.example/"):
+            raise TileNotFoundError(url)
+        return await log.get(url)
+
+    sink = Collect()
+    result = await tilewatch.watch_tiles(
+        tiled, TileCursor(), sink, get=get, verifiers=verifiers, origin=ORIGIN
+    )
+    assert result.delivered == 300
+    assert asked[:2] == [
+        "https://dead.invented.example/checkpoint",
+        "https://log.invented.example/checkpoint",
+    ]
+
+    async def nothing(url: str) -> bytes:
+        raise TileNotFoundError(url)
+
+    with pytest.raises(TileNotFoundError):
+        await tilewatch.watch_tiles(
+            tiled, TileCursor(), Collect(), get=nothing, verifiers=verifiers, origin=ORIGIN
+        )
+
+
+def test_a_data_tile_with_fewer_entries_than_are_proven_is_refused() -> None:
+    """`fetch_tile` already rejects a short tile, so this is the second line of defence, tested where it is."""
+    log = TiledLog(["https://log.invented.example"], spec="tlog-tiles")
+    body = b"".join(struct.pack(">H", 1) + bytes([n]) for n in range(3))
+    hashes = [merkle.leaf_hash(bytes([n])) for n in range(4)]
+    with pytest.raises(VerificationError, match="3 entries, 4 are proven"):
+        tilewatch._verified(log, body, 0, hashes)
+    assert [e.index for e in tilewatch._verified(log, body, 0, hashes[:3])] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_tiles_above_level_one_are_read_and_checked(spec: str) -> None:
+    """A tree of 66819 entries has edge tiles at levels 0, 1 (index 1, width 5) and 2 (index 0, width 1)."""
+    count = 65536 + 5 * 256 + 3
+    log, tiled, verifiers = make(spec, count)
+    sink = Collect()
+    first = await step(log, tiled, verifiers, TileCursor(), sink)
+    assert first.cursor.tree_size == count
+    assert first.cursor.root_hash == log.root(count)
+    assert first.delivered == count
+    for url in ("tile/1/001.p/5", "tile/2/000.p/1"):
+        assert f"https://log.invented.example/{url}" in log.asked
+    for url in ("tile/1/001.p/5", "tile/2/000.p/1"):
+        liar, tiled2, verifiers2 = make(spec, count)
+        good = await liar.get(f"https://log.invented.example/{url}")
+        liar.override[f"https://log.invented.example/{url}"] = bytes([good[0] ^ 1]) + good[1:]
+        refused = Collect()
+        with pytest.raises(VerificationError):
+            await step(liar, tiled2, verifiers2, TileCursor(), refused)
+        assert refused.batches == []
+
+
+def test_a_stored_cursor_is_checked_as_it_is_loaded() -> None:
+    tree, pending = stored(3)
+    good = TileCursor(tree, 0, pending)
+    assert TileCursor.from_json(good.to_json()) == good
+    document = json.loads(good.to_json())
+
+    def variant(**changes: object) -> str:
+        return json.dumps({**document, **changes})
+
+    for bad in (
+        variant(delivered=False),  # a bool is an int in Python, and not a count
+        variant(delivered=1.0),
+        variant(delivered="0"),
+        variant(deferred_passes=0.0),
+        variant(deferred_tile=1.5, deferred_passes=1),
+        variant(deferred_tile=True, deferred_passes=1),
+        variant(pending=["!" + document["pending"][0], *document["pending"][1:]]),
+    ):
+        with pytest.raises(tilewatch.TilewatchError):
+            TileCursor.from_json(bad)
+
+
+def test_a_cursor_that_does_not_describe_a_tree_is_refused() -> None:
+    tree, pending = stored(3)
+    for bad in (
+        lambda: TileCursor(tree, 0, ()),  # three leaves, no pending hashes
+        lambda: TileCursor(tree, 0, pending[:2]),
+        lambda: TileCursor(tree, 0, (*pending, bytes(32))),
+        lambda: TileCursor(tree, 0, (*pending[:2], pending[2][:31])),  # a hash is 32 bytes
+        lambda: TileCursor(tree, 4, pending),  # more delivered than the tree holds
+        lambda: TileCursor(tree, 0, pending, deferred_tile=None, deferred_passes=1),
+        lambda: TileCursor(tree, 0, pending, deferred_tile=0, deferred_passes=0),
+        lambda: TileCursor(tree, 0, pending, deferred_tile=0, deferred_passes=-1),
+    ):
+        with pytest.raises(tilewatch.TilewatchError):
+            bad()
+    assert (
+        TileCursor(tree, 3, pending).delivered == 3
+    )  # pending runs from the start of the delivered tile
+    assert TileCursor(tree, 0, pending, deferred_tile=0, deferred_passes=1).deferred_passes == 1

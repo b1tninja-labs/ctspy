@@ -270,3 +270,34 @@ def test_audit_sct() -> None:
         sctaudit.audit_sct(log, make_sct(7), get=full, tree_size=TREE_SIZE, log_keys=PINNED)
     )
     assert early.verified is True, early.reason
+
+
+def test_an_sct_for_entry_zero_has_a_leaf_index() -> None:
+    """Index 0 is a real index: `present` must not be a truthiness test on it."""
+    sct = make_sct(0)
+    found = sctaudit.find_leaf_index(sct)
+    assert found.present
+    assert found.leaf_index == 0
+    assert sctaudit.audit_tile(sct, data_tile(0, 256), PINNED).verified is True
+
+
+def test_a_timestamp_earlier_than_the_entrys_is_refused_too() -> None:
+    """The comparison is equality: an SCT dated before its entry is as wrong as one dated after it."""
+    for skew in (-1, 1):
+        sct = make_sct(timestamp=BASE_TIME + INDEX + skew)
+        result = sctaudit.audit_tile(sct, TILE_1, PINNED)
+        assert result.verified is False, skew
+        assert "timestamp" in result.reason
+        # unpinned, no signature check can stand in for the comparison
+        unpinned = sctaudit.audit_tile(sct, TILE_1)
+        assert unpinned.verified is False, skew
+        assert f"has {BASE_TIME + INDEX}" in unpinned.reason
+
+
+def test_the_first_position_past_the_end_of_a_partial_tile_is_refused() -> None:
+    """Entry 300 of a 300-entry log is position 44 of a tile that holds 44: one past the end, not an IndexError."""
+    result = sctaudit.audit_tile(make_sct(256 + 44), TILE_1, PINNED)
+    assert result.verified is False
+    assert result.leaf_index == 256 + 44
+    assert "position 44" in result.reason
+    assert "holds 44" in result.reason

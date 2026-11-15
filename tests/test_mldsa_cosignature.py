@@ -192,3 +192,72 @@ def test_a_subtree_cosignature_has_no_timestamp_and_covers_its_range(signer: Any
     ed25519 = checkpoint.ed25519_cosigner_verifier(NAME, bytes(32))
     with pytest.raises(NoteError, match="0x06"):
         checkpoint.verify_subtree_cosignature(ed25519, ORIGIN, 256, 512, ROOT, signature)
+
+
+# -- boundaries of the encoding and of the vkey, which need no backend --------------------------------
+
+
+def test_the_cosigned_subtree_encodes_start_and_end_big_endian() -> None:
+    """A non-zero `start` (so timestamp 0) pinned byte for byte, since the signing tests build theirs with the same function."""
+    start, end = bytes.fromhex("0102030405060708"), bytes.fromhex("1112131415161718")
+    built = checkpoint.cosigned_subtree(
+        NAME, 0, ORIGIN, int.from_bytes(start, "big"), int.from_bytes(end, "big"), ROOT
+    )
+    expected = (
+        b"subtree/v1\n\x00"
+        + bytes([len(NAME)])
+        + NAME.encode()
+        + bytes(8)
+        + bytes([len(ORIGIN)])
+        + ORIGIN.encode()
+        + start
+        + end
+        + ROOT
+    )
+    assert built == expected
+
+
+def test_the_cosigned_subtree_limits_are_exact() -> None:
+    """Names and origins are 1 to 255 bytes; timestamp, start and end are uint64; an empty range is not reversed."""
+    top = 2**64 - 1
+    longest = "n" * 255
+    built = checkpoint.cosigned_subtree(longest, 0, longest, 0, 1, ROOT)
+    assert built[12] == 255
+    assert built[13 : 13 + 255] == longest.encode()
+    with pytest.raises(NoteError):
+        checkpoint.cosigned_subtree("n" * 256, 0, ORIGIN, 0, 1, ROOT)
+    with pytest.raises(NoteError):
+        checkpoint.cosigned_subtree(NAME, 0, "o" * 256, 0, 1, ROOT)
+    with pytest.raises(NoteError):
+        checkpoint.cosigned_subtree(NAME, 0, "", 0, 1, ROOT)
+    # the largest value of each field is accepted, and one more is NoteError, not OverflowError
+    assert checkpoint.cosigned_subtree(NAME, top, ORIGIN, 0, 1, ROOT).count(b"\xff" * 8) == 1
+    assert checkpoint.cosigned_subtree(NAME, 0, ORIGIN, top, top, ROOT).count(b"\xff" * 8) == 2
+    assert checkpoint.cosigned_subtree(NAME, 0, ORIGIN, 0, top, ROOT).count(b"\xff" * 8) == 1
+    for bad in (
+        lambda: checkpoint.cosigned_subtree(NAME, top + 1, ORIGIN, 0, 1, ROOT),
+        lambda: checkpoint.cosigned_subtree(NAME, 0, ORIGIN, top + 1, top + 1, ROOT),
+        lambda: checkpoint.cosigned_subtree(NAME, 0, ORIGIN, 0, top + 1, ROOT),
+        lambda: checkpoint.cosigned_subtree(NAME, 0, ORIGIN, 0, -1, ROOT),
+    ):
+        with pytest.raises(NoteError):
+            bad()
+    # only a reversed range is refused: [7, 7) is empty, not reversed
+    assert checkpoint.cosigned_subtree(NAME, 0, ORIGIN, 7, 7, ROOT)
+
+
+def test_a_vkey_whose_stated_key_id_does_not_follow_from_its_key_is_refused() -> None:
+    public = bytes(range(256)) * 5 + bytes(32)
+    verifier = checkpoint.mldsa44_cosigner_verifier(NAME, public)
+    wrong = verifier.vkey().replace(f"+{verifier.key_id:08x}+", f"+{verifier.key_id ^ 1:08x}+")
+    assert wrong != verifier.vkey()
+    with pytest.raises(NoteError, match="stated key ID"):
+        checkpoint.parse_vkey(wrong)
+
+
+def test_a_type_six_body_that_is_too_long_is_malformed_not_unverified() -> None:
+    public = bytes(1312)
+    blob = checkpoint.key_id(NAME, 6, public).to_bytes(4, "big") + bytes(8 + 2421)
+    data = TEXT + b"\n" + f"{DASH} {NAME} {base64.b64encode(blob).decode()}\n".encode()
+    with pytest.raises(NoteError, match="2420 bytes"):
+        checkpoint.verify_checkpoint(data, [checkpoint.mldsa44_cosigner_verifier(NAME, public)])
