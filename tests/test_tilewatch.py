@@ -132,10 +132,19 @@ async def step(
     verifiers: list[checkpoint.Verifier],
     cursor: TileCursor,
     sink: Collect,
-    **kw: int,
+    *,
+    defer_partial: int = 0,
+    max_tiles: int | None = None,
 ) -> tilewatch.TilePass:
     return await tilewatch.watch_tiles(
-        tiled, cursor, sink, get=log.get, verifiers=verifiers, origin=ORIGIN, **kw
+        tiled,
+        cursor,
+        sink,
+        get=log.get,
+        verifiers=verifiers,
+        origin=ORIGIN,
+        defer_partial=defer_partial,
+        max_tiles=max_tiles,
     )
 
 
@@ -591,3 +600,107 @@ async def test_max_tiles_lets_a_caller_widen_the_budget_and_retry(spec: str) -> 
     assert cursor.tree_size == 0  # the caller's cursor object is never mutated in place
     passed = await step(log, tiled, verifiers, cursor, sink, max_tiles=100)
     assert passed.delivered == 700
+
+
+# -- historical_checkpoint: sound, budget-capped backfill through a log's own past checkpoints ------
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_a_backfill_through_historical_checkpoints_matches_one_pass_against_the_current_one(
+    spec: str,
+) -> None:
+    """2000 entries, walked in three budget-capped hops through three of the log's own past checkpoints
+    (sizes 500, 1200, 2000), end up exactly where one unbounded pass against the current checkpoint would."""
+    log, tiled, verifiers = make(spec, 2000)
+    cursor = TileCursor()
+    sink = Collect()
+    for stop in (500, 1200, 2000):
+        historical = log.checkpoint(stop)
+        passed = await tilewatch.watch_tiles(
+            tiled,
+            cursor,
+            sink,
+            get=log.get,
+            verifiers=verifiers,
+            origin=ORIGIN,
+            max_tiles=40,
+            historical_checkpoint=historical,
+        )
+        cursor = passed.cursor
+    assert cursor.tree_size == 2000
+    assert cursor.root_hash == log.root(2000)
+    assert [entry.index for entry in sink.entries] == list(range(2000))
+    assert [entry.leaf_input for entry in sink.entries] == log.leaf_inputs
+    assert not any(
+        url.endswith("/checkpoint") for url in log.asked
+    )  # historical_checkpoint fetched none
+
+    # the reference: one unbounded pass against the same log's live checkpoint, from scratch, lands on the
+    # same state as the three budget-capped historical hops did
+    reference_pass = await tilewatch.watch_tiles(
+        tiled, TileCursor(), Collect(), get=log.get, verifiers=verifiers, origin=ORIGIN
+    )
+    assert reference_pass.cursor == cursor
+
+
+async def test_historical_checkpoint_is_still_checked_for_origin_and_signature() -> None:
+    log, tiled, verifiers = make("static-ct-api", 500)
+    with pytest.raises(VerificationError, match="origin"):
+        await tilewatch.watch_tiles(
+            tiled,
+            TileCursor(),
+            Collect(),
+            get=log.get,
+            verifiers=verifiers,
+            origin="other.example/log",
+            historical_checkpoint=log.checkpoint(500),
+        )
+    stranger = Ed25519PrivateKey.generate()
+    with pytest.raises(VerificationError):
+        await tilewatch.watch_tiles(
+            tiled,
+            TileCursor(),
+            Collect(),
+            get=log.get,
+            verifiers=verifiers,
+            origin=ORIGIN,
+            historical_checkpoint=log.checkpoint(500, key=stranger),
+        )
+
+
+async def test_a_forked_or_shrunk_historical_checkpoint_is_refused_the_same_way() -> None:
+    """A supplied checkpoint is checked exactly like a fetched one: same size, different root (a fork, validly
+    signed by the same key over different entries) and a genuinely smaller size are both refused."""
+    log, tiled, verifiers = make("static-ct-api", 500)
+    first = await tilewatch.watch_tiles(
+        tiled,
+        TileCursor(),
+        Collect(),
+        get=log.get,
+        verifiers=verifiers,
+        origin=ORIGIN,
+        historical_checkpoint=log.checkpoint(500),
+    )
+    other, _, _ = make("static-ct-api", 500)
+    other.leaf_inputs[10] = b"forked"
+    other.key = log.key
+    with pytest.raises(VerificationError, match="forked"):
+        await tilewatch.watch_tiles(
+            tiled,
+            first.cursor,
+            Collect(),
+            get=log.get,
+            verifiers=verifiers,
+            origin=ORIGIN,
+            historical_checkpoint=other.checkpoint(),
+        )
+    with pytest.raises(VerificationError, match="after this monitor verified"):
+        await tilewatch.watch_tiles(
+            tiled,
+            first.cursor,
+            Collect(),
+            get=log.get,
+            verifiers=verifiers,
+            origin=ORIGIN,
+            historical_checkpoint=log.checkpoint(200),
+        )

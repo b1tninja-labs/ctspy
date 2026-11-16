@@ -60,13 +60,18 @@ the next pass because its root will not extend to the signed one.
 
 Remaining honestly unmet: this pass reads every level-0 hash tile from the cursor to the head, so a first
 pass over a large log is linear in the log and `sink` receives it in one call. `max_tiles` lets a caller
-refuse a pass whose gap is too large for its budget (checked before any tile request), but it does not
-let a pass make partial, verified progress through a gap it cannot afford to finish: a tiled log has no
-consistency proof for an intermediate size, so there is nothing short of the whole gap to prove and
-persist. A bulk backfill against a log whose first gap is the entire log therefore still needs one
-uninterrupted pass (or a caller-side mechanism outside this module, such as reading tiles directly and
-constructing a `TileCursor` by hand for a size it has independently confirmed). Nothing here fetches the
-full tile "in parallel" as the fallback the text suggests; `tiles.fetch_tile` falls back sequentially.
+refuse a pass whose gap is too large for its budget (checked before any tile request); `historical_checkpoint`
+lets it split a large backfill into several affordable passes, each against one of the log's own real past
+checkpoints - but only when the caller has such a history to step through. Without one (the ordinary case
+for a log nobody tailed from early on), there is no protocol-sound smaller target: the first pass against a
+large existing log costs the whole gap, in one call, or it is refused. Splitting that single, unavoidable
+first pass itself into several still-sound, still-cheap-to-persist steps would need an actual Merkle audit
+path from an arbitrary tile up to the nearest frontier peak (so a tile's content can be trusted at delivery
+time without re-deriving the whole fold, and without the cursor retaining the raw hash of every leaf not yet
+delivered - which a tree of any real size cannot afford to keep). No such primitive exists in `tiles.py`
+today, and building one is a correctness-sensitive piece of its own, not sketched further here. Nothing here
+fetches the full tile "in parallel" as the fallback the text suggests; `tiles.fetch_tile` falls back
+sequentially.
 """
 
 from __future__ import annotations
@@ -248,6 +253,7 @@ async def watch_tiles(
     origin: str,
     defer_partial: int = 0,
     max_tiles: int | None = None,
+    historical_checkpoint: bytes | None = None,
 ) -> TilePass:
     """One pass over the tiled log `log`; see the module docstring for the order, the proof and the policy.
 
@@ -260,19 +266,33 @@ async def watch_tiles(
     `max_tiles`, when given, bounds the number of level-0 and data/entry tile requests this call may make to
     close the gap between `cursor` and the checkpoint. A tiled log serves no consistency proof for an
     intermediate size (unlike RFC 6962's `get-sth-consistency`, section 4.4), so this call either proves the
-    whole gap against the signed checkpoint or none of it - there is no partial, verified position to stop
-    at and persist mid-gap. So the check runs before any tile request: if the gap would need more tile
+    whole gap against the checkpoint it is given or none of it - there is no partial, verified position to
+    stop at and persist mid-gap. So the check runs before any tile request: if the gap would need more tile
     requests than `max_tiles` allows, this raises `TilewatchError` naming the estimate, having spent only the
-    one checkpoint request, and `cursor` is unconsumed. The caller can retry with a larger budget, or simply
-    call again later once a smaller gap has had time to accumulate on its own (the usual tailing case); a
-    bulk backfill against an existing large log, where the first gap is the whole log, has no such option
-    yet (see the module docstring's unmet item). The estimate overcounts on purpose, never under.
+    one checkpoint request (or none, with `historical_checkpoint`), and `cursor` is unconsumed.
+
+    `historical_checkpoint`, when given, is used as the checkpoint for this pass instead of fetching
+    `<prefix>/checkpoint` - a checkpoint the caller already holds, from an earlier pass of its own or from
+    some other source it trusts enough to hand in (tlog-witness's `Monitor Retrieval Mechanism` serves only
+    the *current* cosigned checkpoint, not a history, so where that history comes from is the caller's).
+    This is what makes a bulk backfill against an already-large log affordable: stepping through a sequence
+    of a log's own past checkpoints (sizes `s_1 < s_2 < ... < s_n`, each one real and signed) in several
+    `max_tiles`-sized calls proves the same thing a single call against the current checkpoint would, in
+    pieces a budget can afford, with no new cryptographic machinery - each call is exactly the frontier
+    extension this module already does, just against an older target. Without such a history (the ordinary
+    case for a log nobody has tailed from early on), there is no smaller, protocol-sound target: the first
+    verification this module can make is against whatever checkpoint exists, in one pass, and `max_tiles`
+    can only let the caller refuse that pass cleanly rather than spend the budget finding out the hard way.
     """
     if defer_partial < 0:
         raise ValueError("defer_partial is not negative")
     if max_tiles is not None and max_tiles < 0:
         raise ValueError("max_tiles is not negative")
-    text = await _first(log, "checkpoint", get)
+    text = (
+        historical_checkpoint
+        if historical_checkpoint is not None
+        else await _first(log, "checkpoint", get)
+    )
     verified, signatures = verify_checkpoint(text, tuple(verifiers))
     if verified.origin != origin:
         raise VerificationError(

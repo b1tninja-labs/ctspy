@@ -7,10 +7,15 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 ### Added
 
 - `tilewatch.watch_tiles(..., max_tiles=...)`: refuses a pass whose gap would need more tile requests than
-  `max_tiles` allows, checked before any of them. It is a budget check, not a resumable chunked walk: a
-  tiled log has no consistency proof for an intermediate size, so a refused gap must be retried whole, not
-  resumed in pieces. Raised while scoping certledger's planned CT corpus walk; the harder gap (partial,
-  budget-capped progress through one huge first-pass backfill) is recorded as an open row in `ROADMAP.md`.
+  `max_tiles` allows, checked before any of them.
+- `tilewatch.watch_tiles(..., historical_checkpoint=...)`: verifies against a checkpoint the caller already
+  holds instead of fetching the current one, so a sequence of a log's own past checkpoints can be walked in
+  several `max_tiles`-capped calls - a sound, budget-capped backfill, with no new cryptographic machinery,
+  for a log whose checkpoint history the caller has. Both were raised while scoping certledger's planned CT
+  corpus walk (owner decision 2026-11-15). The gap that remains - a first-ever backfill of a log nobody has
+  a checkpoint history for, which still costs the whole gap in one pass - is a protocol limit, not a missing
+  feature here, and is recorded as an open row in `ROADMAP.md` naming the Merkle-proof primitive that would
+  be needed to split even that, and why it is not sketched further.
 - `ctspy.tiles` (round 8): tile paths and widths, the strict data-tile (`TileLeaf`) parse, the data-tile to level-0-hash-tile check,
   the subtree hash a tile contributes upward, and a sans-IO `fetch_tile` over a caller-supplied `get`, from C2SP
   tlog-tiles and static-ct-api at commit `09f3e51`. Invented tile vectors; no production tile yet.
