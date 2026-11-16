@@ -7,6 +7,8 @@ or raises. `watch` performs one pass of section 5.3's loop - fetch and verify th
 entries, confirm they hash to the signed root - and returns the cursor to persist. "Go to step 5" is the
 caller's loop, and so is the sleep between passes.
 
+Rate limiting, backoff and retry on a transport error are `get`'s job, the same as for `tiles.fetch_tile`: nothing here sleeps or retries, so a 429 or a timeout is `get`'s to absorb before returning or re-raising.
+
 **The cursor is the compact frontier, not the log.** Section 5.3 step 8 lets a monitor either keep every
 entry and recompute the tree or keep nothing and check a consistency proof. The frontier - the roots of the
 perfect subtrees that make up the tree, one per set bit of its size - is enough to extend the tree by new

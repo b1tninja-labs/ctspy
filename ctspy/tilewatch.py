@@ -17,6 +17,8 @@ follows a growing tiled log must do is in two C2SP documents read at commit 09f3
 :func:`watch_tiles` is sans-IO like `monitor.watch`: the caller supplies ``get(url)``, which returns a body or
 raises :class:`~ctspy.tiles.TileNotFoundError`, and a ``sink`` for entries. One call is one pass; the
 caller's loop is the loop and the sleep.
+Rate limiting, backoff and retry on a transport error are ``get``'s job; nothing here sleeps or retries,
+so a 429 or a timeout is ``get``'s to absorb before returning or re-raising.
 
 **Order of a pass.** The checkpoint is fetched and verified (:func:`ctspy.checkpoint.verify_checkpoint`,
 then the origin line); a smaller tree and a same-size tree with another root are refused. Then the level-0
@@ -57,7 +59,13 @@ and the deferral counter. A cursor is the caller's record and is not authenticat
 the next pass because its root will not extend to the signed one.
 
 Remaining honestly unmet: this pass reads every level-0 hash tile from the cursor to the head, so a first
-pass over a large log is linear in the log and `sink` receives it in one call. Nothing here fetches the
+pass over a large log is linear in the log and `sink` receives it in one call. `max_tiles` lets a caller
+refuse a pass whose gap is too large for its budget (checked before any tile request), but it does not
+let a pass make partial, verified progress through a gap it cannot afford to finish: a tiled log has no
+consistency proof for an intermediate size, so there is nothing short of the whole gap to prove and
+persist. A bulk backfill against a log whose first gap is the entire log therefore still needs one
+uninterrupted pass (or a caller-side mechanism outside this module, such as reading tiles directly and
+constructing a `TileCursor` by hand for a size it has independently confirmed). Nothing here fetches the
 full tile "in parallel" as the fallback the text suggests; `tiles.fetch_tile` falls back sequentially.
 """
 
@@ -239,6 +247,7 @@ async def watch_tiles(
     verifiers: Sequence[Verifier],
     origin: str,
     defer_partial: int = 0,
+    max_tiles: int | None = None,
 ) -> TilePass:
     """One pass over the tiled log `log`; see the module docstring for the order, the proof and the policy.
 
@@ -247,9 +256,22 @@ async def watch_tiles(
     (`checkpoint.static_log_origin(submission_prefix)`), checked because a type-0x05 signature does not cover
     it. `defer_partial` is the number of passes a trailing partial data tile may be skipped (0: never).
     Refuses a smaller tree and a same-size tree with another root (`VerificationError`).
+
+    `max_tiles`, when given, bounds the number of level-0 and data/entry tile requests this call may make to
+    close the gap between `cursor` and the checkpoint. A tiled log serves no consistency proof for an
+    intermediate size (unlike RFC 6962's `get-sth-consistency`, section 4.4), so this call either proves the
+    whole gap against the signed checkpoint or none of it - there is no partial, verified position to stop
+    at and persist mid-gap. So the check runs before any tile request: if the gap would need more tile
+    requests than `max_tiles` allows, this raises `TilewatchError` naming the estimate, having spent only the
+    one checkpoint request, and `cursor` is unconsumed. The caller can retry with a larger budget, or simply
+    call again later once a smaller gap has had time to accumulate on its own (the usual tailing case); a
+    bulk backfill against an existing large log, where the first gap is the whole log, has no such option
+    yet (see the module docstring's unmet item). The estimate overcounts on purpose, never under.
     """
     if defer_partial < 0:
         raise ValueError("defer_partial is not negative")
+    if max_tiles is not None and max_tiles < 0:
+        raise ValueError("max_tiles is not negative")
     text = await _first(log, "checkpoint", get)
     verified, signatures = verify_checkpoint(text, tuple(verifiers))
     if verified.origin != origin:
@@ -266,6 +288,17 @@ async def watch_tiles(
         raise VerificationError(
             f"two different roots for a tree of {size} entries: the log has forked"
         )
+    if max_tiles is not None and size > old.tree_size:
+        # cursor.delivered <= old.tree_size always, so starting there overcounts rather than undercounts.
+        first_tile = cursor.delivered // FULL_WIDTH
+        last_tile = (size - 1) // FULL_WIDTH
+        tile_count = last_tile - first_tile + 1
+        estimate = 2 * tile_count + 8  # level-0 + data/entry tiles, plus a margin for the edges
+        if estimate > max_tiles:
+            raise TilewatchError(
+                f"advancing from {old.tree_size} to the checkpoint's {size} entries needs about {estimate} "
+                f"tile requests, over the max_tiles budget of {max_tiles}; nothing was requested for the gap"
+            )
 
     base = cursor.delivered // FULL_WIDTH * FULL_WIDTH
     leaf_hashes = list(cursor.pending)  # level-0 hashes of positions base .. old size

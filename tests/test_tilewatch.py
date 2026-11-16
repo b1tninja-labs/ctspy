@@ -529,3 +529,65 @@ def test_a_cursor_that_does_not_describe_a_tree_is_refused() -> None:
         TileCursor(tree, 3, pending).delivered == 3
     )  # pending runs from the start of the delivered tile
     assert TileCursor(tree, 0, pending, deferred_tile=0, deferred_passes=1).deferred_passes == 1
+
+
+# -- max_tiles: a request budget, checked before any tile request -----------------------------------
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_max_tiles_refuses_a_gap_too_large_for_the_budget_before_any_tile_request(
+    spec: str,
+) -> None:
+    """A gap of 700 entries needs several level-0 and data/entry tile fetches; a budget of 1 cannot afford it,
+    and the refusal costs only the checkpoint request - nothing for the gap, and the cursor is unconsumed."""
+    log, tiled, verifiers = make(spec, 700)
+    sink = Collect()
+    cursor = TileCursor()
+    with pytest.raises(tilewatch.TilewatchError, match="max_tiles budget"):
+        await step(log, tiled, verifiers, cursor, sink, max_tiles=1)
+    assert log.asked == ["https://log.invented.example/checkpoint"]
+    assert sink.batches == []
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_max_tiles_allows_a_gap_the_budget_covers(spec: str) -> None:
+    """The same 700-entry gap succeeds, byte for byte as without a budget, once the budget is generous enough."""
+    log, tiled, verifiers = make(spec, 700)
+    sink = Collect()
+    cursor = TileCursor()
+    passed = await step(log, tiled, verifiers, cursor, sink, max_tiles=100)
+    assert passed.cursor.tree_size == 700
+    assert passed.delivered == 700
+
+
+async def test_max_tiles_does_not_apply_when_the_log_has_not_grown() -> None:
+    """The log is unchanged: the checkpoint matches the cursor exactly, there is no gap, and even max_tiles=0
+    does not refuse (one checkpoint request, nothing for a gap that does not exist)."""
+    log, tiled, verifiers = make("static-ct-api", 300)
+    sink = Collect()
+    cursor = TileCursor()
+    first = await step(log, tiled, verifiers, cursor, sink)
+    log.asked.clear()
+    again = await step(log, tiled, verifiers, first.cursor, sink, max_tiles=0)
+    assert again.delivered == 0
+    assert again.cursor == first.cursor
+
+
+async def test_max_tiles_is_not_negative() -> None:
+    log, tiled, verifiers = make("static-ct-api", 300)
+    with pytest.raises(ValueError, match="not negative"):
+        await step(log, tiled, verifiers, TileCursor(), Collect(), max_tiles=-1)
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_max_tiles_lets_a_caller_widen_the_budget_and_retry(spec: str) -> None:
+    """A budget too small for 700 entries, then exactly enough: the first call changes nothing, the second
+    delivers everything from scratch (not a partial, resumed position - there is none to resume from)."""
+    log, tiled, verifiers = make(spec, 700)
+    sink = Collect()
+    cursor = TileCursor()
+    with pytest.raises(tilewatch.TilewatchError):
+        await step(log, tiled, verifiers, cursor, sink, max_tiles=2)
+    assert cursor.tree_size == 0  # the caller's cursor object is never mutated in place
+    passed = await step(log, tiled, verifiers, cursor, sink, max_tiles=100)
+    assert passed.delivered == 700

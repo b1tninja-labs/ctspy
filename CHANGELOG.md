@@ -6,6 +6,11 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ### Added
 
+- `tilewatch.watch_tiles(..., max_tiles=...)`: refuses a pass whose gap would need more tile requests than
+  `max_tiles` allows, checked before any of them. It is a budget check, not a resumable chunked walk: a
+  tiled log has no consistency proof for an intermediate size, so a refused gap must be retried whole, not
+  resumed in pieces. Raised while scoping certledger's planned CT corpus walk; the harder gap (partial,
+  budget-capped progress through one huge first-pass backfill) is recorded as an open row in `ROADMAP.md`.
 - `ctspy.tiles` (round 8): tile paths and widths, the strict data-tile (`TileLeaf`) parse, the data-tile to level-0-hash-tile check,
   the subtree hash a tile contributes upward, and a sans-IO `fetch_tile` over a caller-supplied `get`, from C2SP
   tlog-tiles and static-ct-api at commit `09f3e51`. Invented tile vectors; no production tile yet.

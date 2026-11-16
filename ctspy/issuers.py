@@ -12,6 +12,8 @@ Nothing here touches the network: :func:`fetch_issuer` takes the same ``get(url)
 :func:`ctspy.tiles.fetch_tile`. The Content-Type is the transport's to look at; the body is judged on its
 bytes alone. The endpoint is immutable and its caching headers SHOULD be long-lived, which is the
 caller's cache to honour, not a check this module can make on a body.
+Rate limiting, backoff and retry on a transport error are ``get``'s job too, as for every other sans-IO
+function in this package.
 """
 
 from __future__ import annotations
