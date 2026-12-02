@@ -98,6 +98,7 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | `client` | `add-chain` and `add-pre-chain`, sans-IO, with the returned SCT verified over the chain sent (RFC 6962 sections 4.1, 4.2) |
 | `monitor` | one pass of the RFC 6962 section 5.3 loop, sans-IO, with a durable frontier cursor; what to alert on is the sink's |
 | `tilewatch` | one pass over a tiled log: verified checkpoint, level-0 hash tiles, frontier consistency, entries to the sink only after proof (static-ct-api, tlog-tiles) |
+| `anchors` | a log's `get-roots` / `get-anchors` answer, decoded as a list of DER certificates (unauthenticated: the list says nothing about trust) |
 | `issuers` | a static log's issuer certificates by fingerprint, checked to hash to it |
 | `sctaudit` | an SCT from a static log checked against the entry its `leaf_index` names |
 | `policy` | stub: which logs and artifacts a deployment will accept (a non-goal below; see ROADMAP) |

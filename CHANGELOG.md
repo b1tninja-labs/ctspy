@@ -6,6 +6,11 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ### Added
 
+- `ctspy.anchors.parse_anchor_list`: a log's `get-roots` (RFC 6962) or `get-anchors` (RFC 9162) answer as a tuple of DER
+  certificates and an optional `max_chain_length`, each element checked to be one DER certificate and refused rather
+  than skipped. The list is unauthenticated and the result says nothing about trust. Hand-built certificates only;
+  never run against a real log, and the RFC section text was not re-read (the RFC library is empty here), so its
+  ROADMAP row is `[part]`.
 - `tilewatch.watch_tiles(..., max_tiles=...)`: refuses a pass whose gap would need more tile requests than
   `max_tiles` allows, checked before any of them.
 - `tilewatch.watch_tiles(..., historical_checkpoint=...)`: verifies against a checkpoint the caller already
@@ -79,6 +84,10 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ### Changed
 
+- A deeply nested JSON body from a log (about 1,000 levels is enough) made `json.loads` raise a bare `RecursionError`,
+  which escaped `monitor.watch`, `client.add_chain`, `monitor.Cursor.from_json`, `tilewatch.TileCursor.from_json`
+  and `anchors.parse_anchor_list` instead of the package's own error; `anchors` also leaked `UnicodeDecodeError` for
+  bytes that are not UTF-8 and a plain `ValueError` for base64 text with a non-ASCII character. All now raise their module's error, each with a regression test.
 - `loglist.LogListFormatError` is now a `CtspyError` as well as a `ValueError`, so one `except CtspyError` catches
   what the log-list reader rejects, as `errors.py` always said it would; code that catches `ValueError` is unaffected.
   Found by fuzzing every parser entry point (about 96,000 inputs, none hung, no other class escaped), and

@@ -6,6 +6,7 @@ CT is the audit trail for the whole Web PKI and Python cannot read it.
 from __future__ import annotations
 
 from . import (
+    anchors,
     apps,
     certscan,
     checkpoint,
@@ -57,6 +58,7 @@ __all__ = [
     "__version__",
     "acceptable",
     "add_chain",
+    "anchors",
     "apps",
     "certscan",
     "checkpoint",
