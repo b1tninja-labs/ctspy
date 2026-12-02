@@ -868,3 +868,20 @@ def test_a_tiled_log_may_stop_at_level_0_and_balancing_rotates_whole_lists() -> 
         (names[2], names[0], names[1]),
         names,
     ]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tile/" + "9" * 4301 + "/000",
+        "tile/0/000.p/" + "9" * 4301,
+        "tile/0/000.p/9999",
+        "tile/000/000",
+    ],
+    ids=["level-4301-digits", "width-4301-digits", "width-4-digits", "level-leading-zeros"],
+)
+def test_a_tile_path_with_a_run_of_digits_is_refused_not_leaked_as_a_valueerror(path: str) -> None:
+    """Python's `int()` raises a bare ValueError for more than 4,300 digits; a hostile path must get the
+    package's own error, as every other malformed path does (and four digits is not a width at all)."""
+    with pytest.raises(TranscriptError):
+        tiles.parse_tile_path(path)

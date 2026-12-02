@@ -250,7 +250,9 @@ def parse_tile_path(path: str, *, max_level: int = MAX_LEVEL_STATIC_CT) -> TileR
     width = FULL_WIDTH
     if match["width"] is not None:
         text = match["width"]
-        if text != str(int(text)) or not 1 <= int(text) <= FULL_WIDTH - 1:
+        # a width is 1 to 255, so at most 3 digits; the length test also keeps int() clear of Python's
+        # 4300-digit conversion limit, which raises a bare ValueError on a hostile run of digits
+        if len(text) > 3 or text != str(int(text)) or not 1 <= int(text) <= FULL_WIDTH - 1:
             raise TranscriptError(
                 f"{path!r}: a partial tile is 1 to 255 hashes wide, no leading zero"
             )
@@ -261,7 +263,7 @@ def parse_tile_path(path: str, *, max_level: int = MAX_LEVEL_STATIC_CT) -> TileR
         return TileRef("data", 0, index, width)
     if name == "entries":
         return TileRef("entries", 0, index, width)
-    if name != str(int(name)) or int(name) > max_level:
+    if len(name) > len(str(max_level)) or name != str(int(name)) or int(name) > max_level:
         raise TranscriptError(
             f"{path!r}: level {name} is not 0..{max_level} without leading zeroes"
         )
