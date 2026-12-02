@@ -190,7 +190,14 @@ class TileCursor:
                 data["deferred_tile"],
                 data["deferred_passes"],
             )
-        except (ValueError, KeyError, TypeError, binascii.Error, monitor.MonitorError) as error:
+        except (
+            ValueError,
+            KeyError,
+            TypeError,
+            binascii.Error,
+            monitor.MonitorError,
+            RecursionError,
+        ) as error:
             raise TilewatchError(f"not a stored tile cursor: {error}") from error
         for number in (delivered, passes, *(() if tile is None else (tile,))):
             if isinstance(number, bool) or not isinstance(number, int):

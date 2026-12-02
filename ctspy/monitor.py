@@ -145,7 +145,7 @@ class Cursor:
             size = data["tree_size"]
             frontier = tuple(base64.b64decode(node, validate=True) for node in data["frontier"])
             stored_root = base64.b64decode(data["root_hash"], validate=True)
-        except (ValueError, KeyError, TypeError, binascii.Error) as error:
+        except (ValueError, KeyError, TypeError, binascii.Error, RecursionError) as error:
             raise MonitorError(f"not a stored cursor: {error}") from error
         if isinstance(size, bool) or not isinstance(size, int):
             raise MonitorError("the stored tree_size is not an integer")
@@ -167,7 +167,11 @@ class Pass:
 def _json(body: bytes, what: str) -> dict[str, object]:
     try:
         value = json.loads(body)
-    except (UnicodeDecodeError, ValueError) as error:
+    except (
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as error:  # nesting too deep is not JSON either
         raise MonitorError(f"the {what} response is not JSON") from error
     if not isinstance(value, dict):
         raise MonitorError(f"the {what} response is not a JSON object")

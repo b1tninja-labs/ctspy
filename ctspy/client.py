@@ -109,7 +109,11 @@ def _request(chain: Sequence[bytes]) -> tuple[str, bytes]:
 def _response(endpoint: str, body: bytes) -> Submission:
     try:
         answer = json.loads(body)
-    except (UnicodeDecodeError, ValueError) as error:
+    except (
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as error:  # nesting too deep is not JSON either
         raise SubmissionError("the log's response is not JSON") from error
     if not isinstance(answer, dict):
         raise SubmissionError("the log's response is not a JSON object")

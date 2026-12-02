@@ -704,3 +704,11 @@ async def test_a_forked_or_shrunk_historical_checkpoint_is_refused_the_same_way(
             origin=ORIGIN,
             historical_checkpoint=log.checkpoint(200),
         )
+
+
+def test_a_deeply_nested_stored_tile_cursor_is_a_tilewatch_error() -> None:
+    """The stored cursor is the caller's own record, but a corrupted or hostile file must still be refused with
+    the package's error and not a bare RecursionError."""
+    for text in ("[" * 200_000 + "]" * 200_000, "{" * 200_000):
+        with pytest.raises(tilewatch.TilewatchError, match="not a stored tile cursor"):
+            TileCursor.from_json(text)

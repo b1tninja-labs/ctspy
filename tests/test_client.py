@@ -516,3 +516,17 @@ async def test_the_sct_extensions_the_log_returned_are_part_of_what_it_signed() 
     assert result.verified is True, result.reason
     assert result.sct is not None
     assert result.sct.extensions == b"INVENTED-extension"
+
+
+@pytest.mark.parametrize(
+    "deep",
+    [b"[" * 200_000 + b"]" * 200_000, b"{" * 200_000],
+    ids=["array", "object"],
+)
+async def test_deeply_nested_json_from_the_log_is_a_submission_error(deep: bytes) -> None:
+    """`json.loads` raises RecursionError on nesting past the recursion limit; it used to escape `add_chain`
+    as a bare RecursionError instead of `SubmissionError`. SYNTHETIC body."""
+    ca = ec.generate_private_key(ec.SECP256R1())
+    certificate = _certificate("leaf.example", ec.generate_private_key(ec.SECP256R1()), ca)
+    with pytest.raises(client.SubmissionError, match="not JSON"):
+        await client.add_chain(LOG, [certificate], post=Log(deep).post)

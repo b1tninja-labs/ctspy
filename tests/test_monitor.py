@@ -480,3 +480,27 @@ def test_a_stored_cursor_with_a_field_of_the_wrong_kind_is_refused(
 def test_a_stored_cursor_that_is_not_an_object_is_refused(text: str) -> None:
     with pytest.raises(monitor.MonitorError, match="not a stored cursor"):
         monitor.Cursor.from_json(text)
+
+
+# -- a hostile log's deeply nested JSON must not escape as RecursionError ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "deep",
+    [b"[" * 200_000 + b"]" * 200_000, b"{" * 200_000],
+    ids=["array", "object"],
+)
+async def test_deeply_nested_json_from_the_log_is_a_monitor_error(deep: bytes) -> None:
+    """`json.loads` raises RecursionError (not ValueError) on nesting past the recursion limit, which used to
+    escape `watch` as a bare RecursionError instead of the package's own error. SYNTHETIC body."""
+
+    async def get(url: str) -> bytes:
+        return deep
+
+    with pytest.raises(monitor.MonitorError, match="not JSON"):
+        await monitor.watch(ORIGIN, monitor.Cursor(), Collect(), get=get, log_key=KEY)
+
+
+def test_a_deeply_nested_stored_cursor_is_a_monitor_error() -> None:
+    with pytest.raises(monitor.MonitorError, match="not a stored cursor"):
+        monitor.Cursor.from_json("[" * 200_000 + "]" * 200_000)
