@@ -712,3 +712,228 @@ def test_a_deeply_nested_stored_tile_cursor_is_a_tilewatch_error() -> None:
     for text in ("[" * 200_000 + "]" * 200_000, "{" * 200_000):
         with pytest.raises(tilewatch.TilewatchError, match="not a stored tile cursor"):
             TileCursor.from_json(text)
+
+
+# -- backfill: a cold start walked in budget-capped steps, each tile authenticated by tileproof ----------
+
+
+async def backfill_steps(
+    log: SimLog,
+    tiled: TiledLog,
+    verifiers: list[checkpoint.Verifier],
+    sink: Collect,
+    *,
+    max_tiles: int,
+    first_cursor: TileCursor | None = None,
+    stop_after: int = 1000,
+) -> tuple[list[tilewatch.TilePass], list[int]]:
+    """Run backfill steps against one fixed checkpoint until nothing is withheld; the tile requests per step."""
+    historical = log.checkpoint()
+    cursor = first_cursor or TileCursor()
+    passes: list[tilewatch.TilePass] = []
+    costs: list[int] = []
+    while len(passes) < stop_after:
+        before = len(log.asked)
+        passed = await tilewatch.watch_tiles(
+            tiled,
+            cursor,
+            sink,
+            get=log.get,
+            verifiers=verifiers,
+            origin=ORIGIN,
+            max_tiles=max_tiles,
+            historical_checkpoint=historical,
+            backfill=True,
+        )
+        costs.append(len(log.asked) - before)
+        passes.append(passed)
+        cursor = passed.cursor
+        if not passed.withheld:
+            break
+    return passes, costs
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+@pytest.mark.parametrize("count", [1, 255, 256, 257, 600, 5000])
+async def test_a_cold_backfill_in_steps_ends_where_one_unbounded_pass_ends(
+    spec: str, count: int
+) -> None:
+    log, tiled, verifiers = make(spec, count)
+    sink = Collect()
+    passes, costs = await backfill_steps(log, tiled, verifiers, sink, max_tiles=8)
+    assert [entry.index for entry in sink.entries] == list(range(count))
+    assert [entry.leaf_input for entry in sink.entries] == log.leaf_inputs
+    assert all(cost <= 8 for cost in costs), costs
+    assert not passes[-1].cursor.backfill
+    reference = await tilewatch.watch_tiles(
+        tiled, TileCursor(), Collect(), get=log.get, verifiers=verifiers, origin=ORIGIN
+    )
+    assert passes[-1].cursor == reference.cursor
+    if count >= 5000:
+        assert len(passes) > 1
+        assert all(step.cursor.backfill for step in passes[:-1])
+
+
+async def test_a_backfill_step_reads_the_chain_and_not_every_hash_tile() -> None:
+    """5,000 entries are 20 data tiles; each step stays within 8 requests, and the hash tiles above level 0
+    are fetched once for the whole walk, not once per tile."""
+    log, tiled, verifiers = make("static-ct-api", 5000)
+    _, costs = await backfill_steps(log, tiled, verifiers, Collect(), max_tiles=8)
+    assert max(costs) <= 8
+    # each step re-reads the two edge tiles (levels 0 and 1) to re-derive the frontier; nothing else above level 0
+    assert sum("/tile/1/" in url for url in log.asked) == len(costs)
+    assert sum("/tile/0/" in url for url in log.asked) == 19 + len(
+        costs
+    )  # 19 full tiles once, the partial one each step
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_a_forged_level_zero_tile_is_refused_and_earlier_steps_stay_delivered(
+    spec: str,
+) -> None:
+    log, tiled, verifiers = make(spec, 5000)
+    real = log.hash_tile
+
+    def forged(level: int, index: int, width: int) -> bytes:
+        body = real(level, index, width)
+        if (level, index) == (0, 12):
+            body = bytes([body[0] ^ 1]) + body[1:]
+        return body
+
+    log.hash_tile = forged  # type: ignore[method-assign]
+    sink = Collect()
+    with pytest.raises(VerificationError):
+        await backfill_steps(log, tiled, verifiers, sink, max_tiles=8)
+    assert sink.entries, "steps before the forged tile delivered"
+    assert max(entry.index for entry in sink.entries) < 12 * 256
+
+
+async def test_a_forged_edge_tile_is_refused_before_any_entry_is_delivered() -> None:
+    log, tiled, verifiers = make("static-ct-api", 5000)
+    real = log.hash_tile
+
+    def forged(level: int, index: int, width: int) -> bytes:
+        body = real(level, index, width)
+        if width < 256:  # the edge tile of a level
+            body = body[:-1] + bytes([body[-1] ^ 1])
+        return body
+
+    log.hash_tile = forged  # type: ignore[method-assign]
+    sink = Collect()
+    with pytest.raises(VerificationError):
+        await backfill_steps(log, tiled, verifiers, sink, max_tiles=8)
+    assert not sink.entries
+
+
+async def test_a_forged_data_tile_is_refused_in_a_backfill() -> None:
+    log, tiled, verifiers = make("static-ct-api", 600)
+    real = log.get
+
+    async def get(url: str) -> bytes:
+        body = await real(url)
+        if "/data/" in url and url.endswith("/000"):
+            body = body[:15] + bytes([body[15] ^ 1]) + body[16:]
+        return body
+
+    log.get = get  # type: ignore[method-assign]
+    with pytest.raises(VerificationError):
+        await backfill_steps(log, tiled, verifiers, Collect(), max_tiles=8)
+
+
+async def test_a_continuing_backfill_refuses_a_checkpoint_other_than_the_one_it_began_from() -> (
+    None
+):
+    log, tiled, verifiers = make("static-ct-api", 5000)
+    passes, _ = await backfill_steps(log, tiled, verifiers, Collect(), max_tiles=8, stop_after=1)
+    cursor = passes[0].cursor
+    assert cursor.backfill
+    log.grow(5100)
+    with pytest.raises(tilewatch.TilewatchError, match="historical_checkpoint"):
+        await tilewatch.watch_tiles(
+            tiled, cursor, Collect(), get=log.get, verifiers=verifiers, origin=ORIGIN, max_tiles=8
+        )
+
+
+async def test_a_stored_backfill_cursor_is_only_a_position() -> None:
+    """Round-trip through JSON, then resume; a cursor claiming more delivered than the tree holds, or a
+    backfill flag that is not a boolean, is refused on load."""
+    log, tiled, verifiers = make("tlog-tiles", 5000)
+    sink = Collect()
+    passes, _ = await backfill_steps(log, tiled, verifiers, sink, max_tiles=8, stop_after=2)
+    stored = TileCursor.from_json(passes[-1].cursor.to_json())
+    assert stored == passes[-1].cursor
+    assert stored.backfill
+    rest, _ = await backfill_steps(log, tiled, verifiers, sink, max_tiles=8, first_cursor=stored)
+    assert [entry.index for entry in sink.entries] == list(range(5000))
+    assert not rest[-1].cursor.backfill
+    document = json.loads(stored.to_json())
+    document["delivered"] = 5000
+    with pytest.raises(tilewatch.TilewatchError):
+        TileCursor.from_json(json.dumps(document))
+    document["delivered"], document["backfill"] = 1, "yes"
+    with pytest.raises(tilewatch.TilewatchError):
+        TileCursor.from_json(json.dumps(document))
+
+
+async def test_a_finished_backfill_is_followed_by_ordinary_passes() -> None:
+    log, tiled, verifiers = make("static-ct-api", 600)
+    sink = Collect()
+    passes, _ = await backfill_steps(log, tiled, verifiers, sink, max_tiles=6)
+    log.grow(900)
+    follow = await step(log, tiled, verifiers, passes[-1].cursor, sink)
+    assert follow.cursor.tree_size == 900
+    assert [entry.index for entry in sink.entries] == list(range(900))
+
+
+async def test_a_budget_that_cannot_afford_one_tile_is_refused_not_looped() -> None:
+    log, tiled, verifiers = make("static-ct-api", 5000)
+    with pytest.raises(tilewatch.TilewatchError, match="max_tiles"):
+        await backfill_steps(log, tiled, verifiers, Collect(), max_tiles=2)
+
+
+async def test_backfill_arguments_are_checked() -> None:
+    log, tiled, verifiers = make("static-ct-api", 600)
+    common = {"get": log.get, "verifiers": verifiers, "origin": ORIGIN}
+    with pytest.raises(ValueError, match="max_tiles"):
+        await tilewatch.watch_tiles(tiled, TileCursor(), Collect(), backfill=True, **common)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="defer_partial"):
+        await tilewatch.watch_tiles(
+            tiled,
+            TileCursor(),
+            Collect(),
+            backfill=True,
+            max_tiles=9,
+            defer_partial=1,
+            **common,  # type: ignore[arg-type]
+        )
+    warm = (await step(log, tiled, verifiers, TileCursor(), Collect())).cursor
+    with pytest.raises(tilewatch.TilewatchError, match="cold"):
+        await tilewatch.watch_tiles(
+            tiled,
+            warm,
+            Collect(),
+            backfill=True,
+            max_tiles=9,
+            **common,  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("spec", ["static-ct-api", "tlog-tiles"])
+async def test_a_consistently_forged_tile_pair_is_caught_by_its_ancestors(spec: str) -> None:
+    """The data tile and its level-0 hash tile agree with each other (entry 3100 is another entry), so the
+    per-entry hash check passes; only the chain up to the signed frontier can tell, and does."""
+    log, tiled, verifiers = make(spec, 5000)
+    evil, _, _ = make(spec, 5000)
+    evil.leaf_inputs[3100], evil.wire[3100] = evil.leaf_inputs[3101], evil.wire[3101]
+    real = log.get
+
+    async def get(url: str) -> bytes:
+        if url.endswith(("/tile/0/012", "/tile/data/012", "/tile/entries/012")):
+            return await evil.get(url)
+        return await real(url)
+
+    log.get = get  # type: ignore[method-assign]
+    sink = Collect()
+    with pytest.raises(VerificationError, match="does not hash to entry 12"):
+        await backfill_steps(log, tiled, verifiers, sink, max_tiles=8)
+    assert max((entry.index for entry in sink.entries), default=-1) < 12 * 256

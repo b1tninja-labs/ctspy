@@ -58,19 +58,23 @@ The state is :class:`TileCursor`. Its :meth:`~TileCursor.to_json` form carries t
 and the deferral counter. A cursor is the caller's record and is not authenticated; a tampered one raises on
 the next pass because its root will not extend to the signed one.
 
-Remaining honestly unmet: this pass reads every level-0 hash tile from the cursor to the head, so a first
-pass over a large log is linear in the log and `sink` receives it in one call. `max_tiles` lets a caller
-refuse a pass whose gap is too large for its budget (checked before any tile request); `historical_checkpoint`
-lets it split a large backfill into several affordable passes, each against one of the log's own real past
-checkpoints - but only when the caller has such a history to step through. Without one (the ordinary case
-for a log nobody tailed from early on), there is no protocol-sound smaller target: the first pass against a
-large existing log costs the whole gap, in one call, or it is refused. Splitting that single, unavoidable
-first pass itself into several still-sound, still-cheap-to-persist steps would need an actual Merkle audit
-path from an arbitrary tile up to the nearest frontier peak (so a tile's content can be trusted at delivery
-time without re-deriving the whole fold, and without the cursor retaining the raw hash of every leaf not yet
-delivered - which a tree of any real size cannot afford to keep). No such primitive exists in `tiles.py`
-today, and building one is a correctness-sensitive piece of its own, not sketched further here. Nothing here
-fetches the full tile "in parallel" as the fallback the text suggests; `tiles.fetch_tile` falls back
+**Cold-start backfill (``backfill=True``).** A normal pass reads every level-0 hash tile from the cursor to the
+head, so a first pass over a large log is linear in the log and delivers in one call. A tiled log serves no
+proof for an intermediate size, but a first visit does not need one: with nothing yet trusted, the root of the
+signed checkpoint is rebuilt from the edge tiles alone (:func:`ctspy.tileproof.peaks_from_tiles`, O(log256 N)
+reads), and every data tile is then authenticated on its own by the chain of ancestor hash tiles up to the
+first partial one, which is checked against those verified peaks (:func:`ctspy.tileproof.authenticate_tile`).
+That lets the walk be cut into calls of at most ``max_tiles`` tile requests each. A backfill cursor
+(``TileCursor.backfill``) holds the peaks and the number delivered and no hashes. A later call must be given
+the checkpoint the backfill began from (``historical_checkpoint``, because the log's current one is larger);
+it re-reads the edge tiles and checks them against that checkpoint, so a stored cursor is a position and
+nothing more: its peaks are not trusted. When the last entry is delivered the cursor becomes an ordinary one
+and later passes use the old-frontier fold above. A backfill has no earlier tree, so it makes no append-only
+check. ``defer_partial`` does not apply: the trailing partial tile is fetched like any other.
+
+Without ``backfill`` a pass whose gap exceeds ``max_tiles`` is refused before any tile request, and
+``historical_checkpoint`` still lets a caller who holds a log's past checkpoints step through them. Nothing
+here fetches the full tile "in parallel" as the fallback the text suggests; `tiles.fetch_tile` falls back
 sequentially.
 """
 
@@ -82,7 +86,7 @@ import json
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 
-from . import merkle, monitor, tiles
+from . import merkle, monitor, tileproof, tiles
 from .checkpoint import Checkpoint, VerifiedSignature, Verifier, verify_checkpoint
 from .errors import CtspyError, VerificationError
 from .tiles import FULL_WIDTH, HASH_SIZE, TiledLog, TileLeaf, TileNotFoundError
@@ -134,7 +138,8 @@ class TileCursor:
     ``pending`` are the level-0 hashes from the start of the tile that holds position ``delivered`` up to
     ``tree.tree_size`` (fewer than 256), which are what a later pass verifies that tile against.
     ``deferred_tile``/``deferred_passes`` record which partial data tile has been skipped and for how many
-    passes.
+    passes. ``backfill`` marks a cold-start walk in progress: ``tree`` is the frontier read from the edge
+    tiles of the checkpoint the walk began from, ``delivered`` is how far it got, and ``pending`` is empty.
     """
 
     tree: monitor.Cursor = field(default_factory=monitor.Cursor)
@@ -142,13 +147,19 @@ class TileCursor:
     pending: tuple[bytes, ...] = ()
     deferred_tile: int | None = None
     deferred_passes: int = 0
+    backfill: bool = False
 
     def __post_init__(self) -> None:
         size = self.tree.tree_size
         if not 0 <= self.delivered <= size:
             raise TilewatchError(f"{self.delivered} entries delivered of a tree of {size}")
         base = self.delivered // FULL_WIDTH * FULL_WIDTH
-        if len(self.pending) != size - base:
+        if self.backfill:
+            if self.delivered >= size or self.pending or self.deferred_tile is not None:
+                raise TilewatchError(
+                    "a backfill cursor has entries still to deliver, no pending hashes and no deferral"
+                )
+        elif len(self.pending) != size - base:
             raise TilewatchError(
                 f"a cursor with {self.delivered} of {size} delivered holds {size - base} "
                 f"pending hashes, not {len(self.pending)}"
@@ -176,6 +187,7 @@ class TileCursor:
                 "pending": [base64.b64encode(node).decode("ascii") for node in self.pending],
                 "deferred_tile": self.deferred_tile,
                 "deferred_passes": self.deferred_passes,
+                "backfill": self.backfill,
             }
         )
 
@@ -190,6 +202,7 @@ class TileCursor:
                 data["deferred_tile"],
                 data["deferred_passes"],
             )
+            backfill = data.get("backfill", False)
         except (
             ValueError,
             KeyError,
@@ -202,7 +215,9 @@ class TileCursor:
         for number in (delivered, passes, *(() if tile is None else (tile,))):
             if isinstance(number, bool) or not isinstance(number, int):
                 raise TilewatchError("a stored count is not an integer")
-        return cls(tree, delivered, pending, tile, passes)
+        if not isinstance(backfill, bool):
+            raise TilewatchError("a stored backfill flag is not a boolean")
+        return cls(tree, delivered, pending, tile, passes, backfill)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +276,7 @@ async def watch_tiles(
     defer_partial: int = 0,
     max_tiles: int | None = None,
     historical_checkpoint: bytes | None = None,
+    backfill: bool = False,
 ) -> TilePass:
     """One pass over the tiled log `log`; see the module docstring for the order, the proof and the policy.
 
@@ -287,14 +303,30 @@ async def watch_tiles(
     `max_tiles`-sized calls proves the same thing a single call against the current checkpoint would, in
     pieces a budget can afford, with no new cryptographic machinery - each call is exactly the frontier
     extension this module already does, just against an older target. Without such a history (the ordinary
-    case for a log nobody has tailed from early on), there is no smaller, protocol-sound target: the first
-    verification this module can make is against whatever checkpoint exists, in one pass, and `max_tiles`
-    can only let the caller refuse that pass cleanly rather than spend the budget finding out the hard way.
+    case for a log nobody has tailed from early on) a normal pass is one call, and `max_tiles` can only let
+    the caller refuse it cleanly rather than spend the budget finding out the hard way.
+    `backfill` is the way out of that.
+
+    `backfill=True` (needs `max_tiles`, refuses `defer_partial`) starts a cold backfill from a cursor with
+    nothing verified or delivered, or continues one (a cursor with `backfill` set continues whether or not the
+    argument is passed). Each call makes at most `max_tiles` tile requests after the checkpoint, delivers what
+    it authenticated, and returns a cursor to persist; call again with the same `historical_checkpoint` until
+    `TilePass.withheld` is 0. A call that cannot afford one tile raises `TilewatchError`. A continuing call
+    refuses a checkpoint whose size or root is not the one the backfill began from.
     """
     if defer_partial < 0:
         raise ValueError("defer_partial is not negative")
     if max_tiles is not None and max_tiles < 0:
         raise ValueError("max_tiles is not negative")
+    if backfill or cursor.backfill:
+        if max_tiles is None:
+            raise ValueError("a backfill needs max_tiles, the size of each step")
+        if defer_partial:
+            raise ValueError("defer_partial does not apply to a backfill")
+        if not cursor.backfill and (cursor.tree_size or cursor.delivered):
+            raise TilewatchError(
+                "a backfill starts from a cold cursor: nothing verified, nothing delivered"
+            )
     text = (
         historical_checkpoint
         if historical_checkpoint is not None
@@ -305,6 +337,8 @@ async def watch_tiles(
         raise VerificationError(
             f"the checkpoint names the origin {verified.origin!r}, not {origin!r}"
         )
+    if backfill or cursor.backfill:
+        return await _backfill_pass(log, cursor, sink, get, verified, signatures, max_tiles or 0)
     old = cursor.tree
     size = verified.size
     if size < old.tree_size:
@@ -387,6 +421,91 @@ async def watch_tiles(
     new_base = delivered // FULL_WIDTH * FULL_WIDTH
     kept = tuple(leaf_hashes[new_base - base :])
     result = TileCursor(tree, delivered, kept, deferred_tile, deferred_passes)
+    return TilePass(result, verified, signatures, len(entries), size - delivered)
+
+
+async def _backfill_pass(
+    log: TiledLog,
+    cursor: TileCursor,
+    sink: Sink,
+    get: Getter,
+    verified: Checkpoint,
+    signatures: tuple[VerifiedSignature, ...],
+    max_tiles: int,
+) -> TilePass:
+    """One step of a cold backfill; ``verified`` is already signature- and origin-checked."""
+    size = verified.size
+    if cursor.backfill and (size != cursor.tree_size or verified.root_hash != cursor.root_hash):
+        raise TilewatchError(
+            f"the backfill began at a tree of {cursor.tree_size} entries and the checkpoint now has {size}; "
+            "pass the checkpoint it began from as historical_checkpoint"
+        )
+    if size == 0:
+        return TilePass(TileCursor(), verified, signatures, 0, 0)
+    cache: dict[tuple[int, int, int], bytes] = {}
+    used = 0
+
+    async def fetch(level: int, index: int, width: int) -> None:
+        nonlocal used
+        key = (level, index, width)
+        if key not in cache:
+            cache[key] = await _hash_tile(log, level, index, width, get)
+            used += 1
+
+    def get_tile(level: int, index: int, width: int) -> bytes:
+        return cache[(level, index, width)]
+
+    for level in range(1 + (size.bit_length() - 1) // 8):
+        width = (size >> (8 * level)) % FULL_WIDTH
+        if width:
+            await fetch(level, (size >> (8 * level)) // FULL_WIDTH, width)
+    if used > max_tiles:
+        raise TilewatchError(
+            f"the edge tiles of a tree of {size} entries are {used} requests, "
+            f"over the max_tiles budget of {max_tiles}"
+        )
+    peaks = tileproof.peaks_from_tiles(size, get_tile)
+    frontier = monitor.Cursor(size, peaks)
+    if frontier.root_hash != verified.root_hash:
+        raise VerificationError("the edge tiles do not rebuild the root the checkpoint signs")
+    start = cursor.delivered
+    entries: list[TileEntry] = []
+    delivered = start
+    for index in range(start // FULL_WIDTH, (size - 1) // FULL_WIDTH + 1):
+        width = tiles.tile_width(size, 0, index)
+        chain = [(0, index, width)]
+        while chain[-1][2] == FULL_WIDTH:
+            level = chain[-1][0] + 1
+            parent = index >> (8 * level)
+            chain.append((level, parent, tiles.tile_width(size, level, parent)))
+        cost = 1 + sum(1 for key in chain if key not in cache)
+        if used + cost > max_tiles:
+            if delivered == start:
+                raise TilewatchError(
+                    f"one tile of a tree of {size} entries needs {cost} more requests with {used} used, "
+                    f"over the max_tiles budget of {max_tiles}"
+                )
+            break
+        for key in chain:
+            await fetch(*key)
+        hashes = tileproof.authenticate_tile(size, 0, index, get_tile, peaks=peaks)
+        body = await tiles.fetch_tile(log, index, width, get=get, kind=log.entry_kind)
+        used += 1
+        entries.extend(_verified(log, body, index, hashes))
+        delivered = index * FULL_WIDTH + width
+        if width == FULL_WIDTH:
+            del cache[(0, index, width)]
+    entries = [entry for entry in entries if entry.index >= start]
+    if entries:
+        await sink(entries)
+    if delivered < size:
+        result = TileCursor(frontier, delivered, (), None, 0, True)
+    else:
+        tail = size % FULL_WIDTH
+        pending = (
+            tuple(tiles.parse_hash_tile(cache[(0, size // FULL_WIDTH, tail)], tail)) if tail else ()
+        )
+        result = TileCursor(frontier, size, pending)
     return TilePass(result, verified, signatures, len(entries), size - delivered)
 
 
