@@ -5,8 +5,8 @@ certificates. get-anchors may also carry `max_chain_length`. Neither object has 
 field, and RFC 9162 §5.7 states that this data is not signed. A caller that treats a parsed
 list as authentic has gone past what these bytes can support.
 
-The RFC section numbers and the "not signed" statement above are the module author's and have not been re-read
-against the RFC text (the RFC library was empty on 2026-12-02); the ROADMAP row says so until they are.
+Read against the RFC text on 2026-12-03: RFC 6962 §4.7 (get-roots) and RFC 9162 §5.7 (get-anchors, which says the
+data is not signed and relies on TLS); the ROADMAP row records what each says.
 """
 
 from __future__ import annotations
