@@ -97,7 +97,7 @@ document, which is the honest grain size for a plan. See [docs/rfc-map.md](docs/
 | `tiles` | log storage tiles: paths, sans-IO fetching, data-tile parsing and tile hashes to a root (static-ct-api and tlog-tiles, outside the RFC series) |
 | `client` | `add-chain` and `add-pre-chain`, sans-IO, with the returned SCT verified over the chain sent (RFC 6962 sections 4.1, 4.2) |
 | `monitor` | one pass of the RFC 6962 section 5.3 loop, sans-IO, with a durable frontier cursor; what to alert on is the sink's |
-| `tilewatch` | one pass over a tiled log: verified checkpoint, level-0 hash tiles, frontier consistency, entries to the sink only after proof (static-ct-api, tlog-tiles) |
+| `tilewatch` | one pass over a tiled log: verified checkpoint, level-0 hash tiles, frontier consistency, entries to the sink only after proof (static-ct-api, tlog-tiles); `backfill=True` walks a log nobody has tailed in `max_tiles`-capped steps, each tile authenticated through its ancestors |
 | `tileproof` | a tree's frontier from its edge tiles, and one tile authenticated through its ancestor chain against it (sans-IO) |
 | `anchors` | a log's `get-roots` / `get-anchors` answer, decoded as a list of DER certificates (unauthenticated: the list says nothing about trust) |
 | `issuers` | a static log's issuer certificates by fingerprint, checked to hash to it |

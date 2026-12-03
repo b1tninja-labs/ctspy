@@ -6,6 +6,7 @@ The format follows Keep a Changelog, and this project adheres to Semantic Versio
 
 ### Added
 
+- `tests/test_tilewatch.py`: a 70,000-entry invented log walked by `backfill=True`, so the chain of ancestors is three hash levels deep (level 0, 1, 2), which the smaller logs cannot reach. `README.md` lists the backfill.
 - `ctspy.tileproof`: `peaks_from_tiles` reads a tree's compact frontier from its edge tiles alone, and `authenticate_tile` authenticates one full tile through its ancestor chain against that frontier (required), so a cold backfill can be delivered in chunks. Sans-IO; invented trees checked exhaustively and by mutation. Not yet used by `tilewatch`, and it corrects the earlier ROADMAP claim that a cold start has no sound smaller target.
 - `ctspy.anchors.parse_anchor_list`: a log's `get-roots` (RFC 6962) or `get-anchors` (RFC 9162) answer as a tuple of DER
   certificates and an optional `max_chain_length`, each element checked to be one DER certificate and refused rather

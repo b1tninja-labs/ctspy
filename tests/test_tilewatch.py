@@ -22,7 +22,7 @@ from collections.abc import Sequence
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from ctspy import checkpoint, merkle, monitor, tilewatch
+from ctspy import checkpoint, merkle, monitor, tiles, tilewatch
 from ctspy.errors import VerificationError
 from ctspy.tiles import TiledLog, TileNotFoundError
 from ctspy.tilewatch import TileCursor, TileEntry
@@ -937,3 +937,43 @@ async def test_a_consistently_forged_tile_pair_is_caught_by_its_ancestors(spec: 
     with pytest.raises(VerificationError, match="does not hash to entry 12"):
         await backfill_steps(log, tiled, verifiers, sink, max_tiles=8)
     assert max((entry.index for entry in sink.entries), default=-1) < 12 * 256
+
+
+class FastLog(SimLog):
+    """`SimLog` for logs of tens of thousands of entries: every hash tile is cut from level hashes built once."""
+
+    def __init__(self, count: int, key: Ed25519PrivateKey) -> None:
+        super().__init__("tlog-tiles", count, key)
+        self._roots: dict[int, bytes] = {}
+        level = [merkle.leaf_hash(entry) for entry in self.leaf_inputs]
+        self.levels = [level]
+        while len(level) >= 256:
+            level = [
+                tiles.subtree_hash(level[start : start + 256])
+                for start in range(0, len(level) - 255, 256)
+            ]
+            self.levels.append(level)
+
+    def root(self, size: int) -> bytes:
+        if size not in self._roots:
+            self._roots[size] = merkle.tree_hash(self.leaf_inputs[:size])
+        return self._roots[size]
+
+    def hash_tile(self, level: int, index: int, width: int) -> bytes:
+        return b"".join(self.levels[level][index * 256 : index * 256 + width])
+
+
+async def test_a_backfill_through_a_chain_three_hash_levels_deep() -> None:
+    """70,000 entries: a level-0 tile's parent is a full level-1 tile, whose parent is the partial level-2
+    edge tile, so authenticating tile 0 walks 0 -> 1 -> 2, and the edge tile is checked against the frontier."""
+    key = Ed25519PrivateKey.generate()
+    log = FastLog(70_000, key)
+    verifiers = [checkpoint.ed25519_verifier(ORIGIN, key.public_key().public_bytes_raw())]
+    tiled = TiledLog(["https://log.invented.example"], spec="tlog-tiles")
+    sink = Collect()
+    passes, costs = await backfill_steps(log, tiled, verifiers, sink, max_tiles=12)
+    assert [entry.index for entry in sink.entries] == list(range(70_000))
+    assert all(cost <= 12 for cost in costs)
+    assert any("/tile/2/" in url for url in log.asked)
+    assert not passes[-1].cursor.backfill
+    assert passes[-1].cursor.root_hash == log.root(70_000)
